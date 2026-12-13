@@ -211,7 +211,7 @@ uninstall() {
 install_drivers() {
   local is_loaded
 
-  if is_module_installed "${MODULE_NAME}"; then
+  if [[ $CURRENT_VERSION == None ]] && is_module_installed "${MODULE_NAME}"; then
     echo -e "${RED}An existing driver was found, please uninstall it first.${NC}"
     return 1
   fi
@@ -219,6 +219,7 @@ install_drivers() {
   echo -e "${YELLOW}Installing DKMS drivers...${NC}"
 
   make dkms-add || return 1
+  CURRENT_VERSION="${MODULE_VERSION}"
   dkms install -m "${MODULE_NAME}" -v "${MODULE_VERSION}" || return 1
 
   echo ""
@@ -231,7 +232,13 @@ install_drivers() {
   echo ""
   pause
 
-  [ -n "{MODULE_BLACKLIST}" ] && modprobe -r "${MODULE_BLACKLIST}" || true
+  if systemctl is-active --quiet "$SERVICE_NAME"; then
+    systemctl stop "$SERVICE_NAME" || return 1
+  fi
+  if lsmod | grep -q "${MODULE_LOAD}"; then
+    modprobe -r "${MODULE_LOAD}" || return 1
+  fi
+  modprobe -r "${MODULE_BLACKLIST}" || true
   modprobe "${MODULE_LOAD}" || true
   lsmod | grep -q "${MODULE_LOAD}" && is_loaded=0 || is_loaded=1
 
@@ -239,7 +246,6 @@ install_drivers() {
     echo -e "${GREEN}DKMS drivers loaded successfully!${NC}"
   else
     echo -e "${RED}Error: Failed to load DKMS drivers!${NC}"
-    uninstall
     return 1
   fi
 
@@ -249,14 +255,7 @@ install_drivers() {
   echo "${MODULE_LOAD}" > "${MODULE_LOAD_FILE}"
 
   echo ""
-  echo -e "${YELLOW}*****               ATTENTION               *****${NC}"
-  echo -e "${YELLOW}If other kernels are installed, you may need to${NC}"
-  echo -e "${YELLOW}install the driver for them manually (or wait for${NC}"
-  echo -e "${YELLOW}the next kernel update):${NC}"
-  echo -e "${YELLOW}\$ sudo dkms install ${MODULE_NAME}/${MODULE_VERSION} -k other_kernel ${NC}"
-  echo ""
   echo -e "${GREEN}DKMS drivers installed successfully!${NC}"
-  CURRENT_VERSION="${MODULE_VERSION}"
   return 0
 }
 
@@ -308,15 +307,11 @@ perform_install() {
 
   bash ./dkms-source.sh check || return 1
 
-  # If this is an update/reinstall, perform cleanup first
+  # Keep the DKMS registrations until dkms-add has recorded their kernels.
   if [ "$is_update" = true ]; then
-    echo -e "${BLUE}Performing cleanup before installation...${NC}"
-    uninstall && result=0 || result=$?
-    echo ""
+    result=0
   else
-    # For fresh installs, still check for legacy installations
     legacy_uninstall && result=0 || result=$?
-    echo ""
   fi
 
   if [ $result -eq 0 ]; then
@@ -411,7 +406,6 @@ main_menu() {
         ;;
       3)
         echo -e "${BLUE}Starting reinstallation/update...${NC}"
-        echo -e "${YELLOW}This will completely remove the existing installation first.${NC}"
         perform_install false true
         ;;
       4)

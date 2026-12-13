@@ -112,7 +112,7 @@ install:
 	@sudo rmmod acer_wmi 2>/dev/null || true
 	@echo "blacklist acer_wmi" | sudo tee /etc/modprobe.d/blacklist-acer_wmi.conf > /dev/null
 	sudo dkms build -m $(MODNAME) -v $(PKGVER) -k $(KVER)
-	sudo dkms install -m $(MODNAME) -v $(PKGVER) -k $(KVER) --force
+	sudo dkms install -m $(MODNAME) -v $(PKGVER) -k $(KVER)
 	@echo "$(MODNAME)" | sudo tee /etc/modules-load.d/$(MODNAME).conf > /dev/null
 	# Force a real reload: if any linuwu_sense.ko is already loaded (e.g. a
 	# manually insmod'd test build), plain modprobe below is a no-op and
