@@ -13,6 +13,8 @@ class KernelSelectionTests(unittest.TestCase):
         for args in ([], ["KVER=" + release]):
             plan = self.plan(*args)
             self.assertEqual(plan.returncode, 0, plan.stderr)
+            for change in ("rmmod acer_wmi", "blacklist acer_wmi"):
+                self.assertLess(plan.stdout.index("make dkms-add"), plan.stdout.index(change))
             for action in ("build", "install"):
                 self.assertIn(f"dkms {action} -m linuwu_sense -v 1.0 -k {release}", plan.stdout)
 

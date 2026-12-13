@@ -27,8 +27,8 @@ done
 
 case ${1:-} in
     registered) (( ${#registered[@]} > 0 )) && exit 0 || exit 1 ;;
-    stage|remove|check) ;;
-    *) fail "Expected registered, check, stage or remove" ;;
+    add|remove|check) ;;
+    *) fail "Expected registered, check, add or remove" ;;
 esac
 
 # Check every destination before replacing any of them. Never adopt an
@@ -49,7 +49,7 @@ done
 [[ $1 != check ]] || exit 0
 
 cleanup_stage() {
-    local tmp=$1 dest=$2
+    local status=$? tmp=$1 dest=$2 staged=$3 link=$database/$current/source
     # A signal can arrive as either rename finishes. Check the directories
     # before discarding the only copy of the previous source.
     if [[ -d $tmp/old && ( -d $tmp/new || ! -d $dest ) ]]; then
@@ -59,13 +59,29 @@ cleanup_stage() {
             fail "Could not restore $dest. Previous source retained at $tmp/old"
         fi
     fi
+    # Only undo this attempt's unpublished source. An add can fail after
+    # creating the registration, or another directory may now occupy dest.
+    if [[ $status != 0 && -n $staged && ! -e $link && ! -L $link &&
+          ! -L $dest && $dest -ef /proc/self/fd/$staged ]]; then
+        rm -rf -- "$dest"
+    fi
     rm -rf -- "$tmp"
 }
 
+retire_registered() {
+    local package
+    for package in "${registered[@]}"; do
+        dkms remove -m "${package%/*}" -v "${package#*/}" --all
+        if [[ $1 == remove || $package != "$current" ]]; then
+            rm -rf -- "$sources/${package/\//-}"
+        fi
+    done
+}
+
 stage_source() (
-    local package=$1 dest=$sources/${1/\//-} tmp
+    local package=$1 dest=$sources/${1/\//-} tmp staged=
     tmp=$(mktemp -d "$sources/.linuwu.XXXXXXXX")
-    trap 'cleanup_stage "$tmp" "$dest"' EXIT
+    trap 'cleanup_stage "$tmp" "$dest" "$staged"' EXIT
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
@@ -77,22 +93,29 @@ stage_source() (
     sed -e "s/^PACKAGE_NAME=.*/PACKAGE_NAME=\"${package%\/*}\"/" \
         -e "s/^PACKAGE_VERSION=.*/PACKAGE_VERSION=\"${package#*\/}\"/" dkms.conf > "$tmp/config"
     install -o root -g root -m 0644 "$tmp/config" "$tmp/new/dkms.conf"
+    if [[ ${2:-} == add ]]; then
+        # Keep the new directory open across both the rename and registration.
+        exec {staged}<"$tmp/new"
+    fi
     if [[ -d $dest ]]; then
+        [[ -L $database/$package/source ]] || fail "Unregistered source at $dest"
         mv -T -- "$dest" "$tmp/old"
     fi
     mv -T -- "$tmp/new" "$dest"
+    if [[ ${2:-} == add ]]; then
+        retire_registered add
+        dkms add -m "${current%/*}" -v "$version"
+    fi
 )
 
 # Replace all registered inputs before DKMS reads even the first one.
 for package in "${registered[@]}"; do
-    stage_source "$package"
-done
-if [[ $1 == stage && ! -L $database/$current/source ]]; then
-    stage_source "$current"
-fi
-for package in "${registered[@]}"; do
-    dkms remove -m "${package%/*}" -v "${package#*/}" --all
     if [[ $1 == remove || $package != "$current" ]]; then
-        rm -rf -- "$sources/${package/\//-}"
+        stage_source "$package"
     fi
 done
+if [[ $1 == add ]]; then
+    stage_source "$current" add
+else
+    retire_registered remove
+fi

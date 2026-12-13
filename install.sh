@@ -138,9 +138,6 @@ unload_conflicting_modules() {
 install_dkms_module() {
     print_status "Installing DKMS module..."
     
-    # Add module to DKMS
-    make dkms-add
-    
     # Build and install module
     dkms build "$PACKAGE_NAME/$PACKAGE_VERSION"
     dkms install "$PACKAGE_NAME/$PACKAGE_VERSION"
@@ -330,6 +327,7 @@ main() {
     check_dependencies
     bash ./dkms-source.sh check
     backup_existing
+    make dkms-add
     unload_conflicting_modules
     install_dkms_module
     configure_module_loading
