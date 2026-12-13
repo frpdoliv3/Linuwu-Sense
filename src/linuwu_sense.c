@@ -3608,6 +3608,9 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
  };
 
  static struct power_states current_states;
+ /* The supply reading can change before its event. Until a successful
+  * apply, the live settings still belong to the previous supply. */
+ static int active_supply;
 
  /* Under power_state_lock, a failed switch leaves the hardware unsuitable
   * for capture. Only explicit changes may update the pending target. */
@@ -3679,6 +3682,7 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
          return;
      guard(mutex)(&power_state_lock);
      pending_power_state = NULL;
+     active_supply = acer_is_on_ac_power();
      current_states = (struct power_states) {
          .battery_state.thermal_profile = profile_supported(eco) ? eco : balanced,
          .ac_state.thermal_profile = profile_supported(balanced) ? balanced : eco,
@@ -3768,12 +3772,19 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
      if (!power_profiles_available())
          return;
      mutex_lock(&power_state_lock);
-     err = capture_power_state(!on_ac, &old);
+     if (!pending_power_state && active_supply == on_ac) {
+         mutex_unlock(&power_state_lock);
+         return;
+     }
+     err = active_supply < 0 ? read_power_state(&old) :
+           capture_power_state(active_supply, &old);
      if (err)
          pr_warn("Could not capture previous power profile: %d\n", err);
      /* A missing rollback snapshot must not block switching off Turbo. */
      err = apply_power_state(&current_states, on_ac, err ? NULL : &old);
      pending_power_state = err ? power_state_for(on_ac) : NULL;
+     if (!err)
+         active_supply = on_ac;
      mutex_unlock(&power_state_lock);
      if (err)
          pr_warn("Could not restore power profile: %d\n", err);
@@ -3785,14 +3796,15 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
      const struct acer_predator_state *bat = &current_states.battery_state;
      const struct acer_predator_state *ac = &current_states.ac_state;
      struct acer_predator_state state;
-     int on_ac, err;
+     int err;
 
      guard(mutex)(&power_state_lock);
      if (!pending_power_state) {
-         on_ac = acer_is_on_ac_power();
-         if (on_ac < 0)
-             return on_ac;
-         err = capture_power_state(on_ac, &state);
+         if (active_supply < 0)
+             active_supply = acer_is_on_ac_power();
+         if (active_supply < 0)
+             return active_supply;
+         err = capture_power_state(active_supply, &state);
          if (err)
              return err;
      }
@@ -3830,6 +3842,7 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
      if (err)
          return err;
      current_states = next;
+     active_supply = on_ac;
      pending_power_state = NULL;
      return count;
  }
