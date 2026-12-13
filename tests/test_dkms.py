@@ -60,6 +60,7 @@ fi
         env = dict(os.environ, PATH=f"{self.root}:/usr/bin:/bin")
         result = subprocess.run(args, cwd=self.root, env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode == 0, success, result.stderr)
+        return result
 
     def test_fresh_registration(self):
         self.execute("make", "dkms-add")
@@ -111,3 +112,28 @@ fi
         self.execute("make", "dkms-add", success=False)
         self.assertEqual((existing / "dkms.conf").read_text(), "UNTRUSTED")
         self.assertFalse(self.log.exists())
+
+    def test_interrupted_replacement_restores_registered_source(self):
+        existing = self.register("linuwu-sense")
+        self.stub("mv", """/usr/bin/mv "$@"
+if [[ ${!#} == */old ]]; then
+    kill -TERM "$PPID"
+fi
+""")
+        self.execute("make", "dkms-add", success=False)
+        self.assertFalse(self.log.exists())
+        link = self.db / "linuwu-sense/1.0/source"
+        self.assertEqual(os.readlink(link), str(existing))
+        self.assertEqual((link / "dkms.conf").read_text(), "UNTRUSTED")
+        self.assertEqual(list(self.sources.iterdir()), [existing])
+
+    def test_failed_restore_reports_retained_backup(self):
+        self.register("linuwu_sense")
+        self.stub("mv", """[[ ${!#} == */old ]] || exit 1
+exec /usr/bin/mv "$@"
+""")
+        result = self.execute("make", "dkms-add", success=False)
+        self.assertFalse(self.log.exists())
+        backup, = self.sources.glob(".linuwu.*/old")
+        self.assertEqual((backup / "dkms.conf").read_text(), "UNTRUSTED")
+        self.assertIn(str(backup), result.stderr)

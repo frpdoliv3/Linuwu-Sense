@@ -48,10 +48,27 @@ for package in "${packages[@]}"; do
 done
 [[ $1 != check ]] || exit 0
 
+cleanup_stage() {
+    local tmp=$1 dest=$2
+    # A signal can arrive as either rename finishes. Check the directories
+    # before discarding the only copy of the previous source.
+    if [[ -d $tmp/old && ( -d $tmp/new || ! -d $dest ) ]]; then
+        trap '' HUP INT TERM
+        # mv -n can succeed without moving anything if the path reappeared.
+        if ! mv -nT -- "$tmp/old" "$dest" || [[ -d $tmp/old ]]; then
+            fail "Could not restore $dest. Previous source retained at $tmp/old"
+        fi
+    fi
+    rm -rf -- "$tmp"
+}
+
 stage_source() (
     local package=$1 dest=$sources/${1/\//-} tmp
     tmp=$(mktemp -d "$sources/.linuwu.XXXXXXXX")
-    trap 'rm -rf -- "$tmp"' EXIT
+    trap 'cleanup_stage "$tmp" "$dest"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     install -d -o root -g root -m 0755 "$tmp/new" "$tmp/new/src"
     install -o root -g root -m 0644 Makefile "$tmp/new/"
     install -o root -g root -m 0644 src/linuwu_sense.c "$tmp/new/src/"
@@ -63,11 +80,7 @@ stage_source() (
     if [[ -d $dest ]]; then
         mv -T -- "$dest" "$tmp/old"
     fi
-    if ! mv -T -- "$tmp/new" "$dest"; then
-        trap - EXIT
-        [[ ! -d $tmp/old ]] || mv -T -- "$tmp/old" "$dest"
-        fail "Source replacement failed. Check $tmp"
-    fi
+    mv -T -- "$tmp/new" "$dest"
 )
 
 # Replace all registered inputs before DKMS reads even the first one.
