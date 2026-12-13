@@ -1,0 +1,162 @@
+"""Inject firmware failures into the driver and save its sysfs output on stop."""
+import ctypes
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import linuwu_state as state
+
+
+PROFILES = [20, 30, 6, 70, 80, 5]
+
+
+def build_driver(directory):
+    # Compile the actual callbacks with simulated WMI, without loading a module.
+    source = Path("src/linuwu_sense.c").read_text()
+
+    def declarations(first, after):
+        begin = source.index(first)
+        end = source.index(after, begin)
+        return source[source.rindex("static ", 0, begin):source.rindex("static ", 0, end)]
+
+    enum = source.index("enum acer_predator_v4_thermal_profile {")
+    callbacks = [
+        source[enum:source.index("};", enum) + 2],
+        declarations("acer_profiles[]", "anv15_ec_profile_init("),
+        declarations("acer_predator_v4_platform_profile_get(",
+                     "acer_predator_v4_platform_profile_probe("),
+        declarations("acer_thermal_profile_change(", "acer_kbd_dock_state_to_sw_tablet_mode("),
+        declarations("cpu_fan_speed =", "DEVICE_ATTR_ADMIN_RW(power_profiles)"),
+    ]
+    (directory / "power_callbacks.h").write_text("\n".join(callbacks))
+    library = directory / "power.so"
+    subprocess.run(["cc", "-shared", "-fPIC", "-Wall", "-I", directory,
+                    "tests/power_firmware.c", "-o", library], check=True)
+    return ctypes.CDLL(str(library))
+
+
+class PowerTransitions(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.driver = build_driver(Path(tmp.name))
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        paths = patch.multiple(state, DEVICE=root / "sys", STATE=root / "state",
+                               RUNTIME=root / "run", LEGACY=root / "etc")
+        paths.start()
+        self.addCleanup(paths.stop)
+        self.control = state.DEVICE / "predator_sense" / state.POWER
+        self.control.parent.mkdir(parents=True)
+        self.control.touch()
+        state.STATE.mkdir()
+        state.RUNTIME.mkdir()
+        self.path = state.STATE / "power.json"
+        self.buf = ctypes.create_string_buffer(4096)
+
+    def start(self, on_ac, profiles=PROFILES):
+        state.atomic_save(self.path, state.POWER, profiles)
+        self.assertEqual(state.run(state.restore), 0)
+        record = self.control.read_bytes()
+        self.assertEqual(self.driver.start(on_ac, record), len(record))
+
+    def check_active(self, expected):
+        profile = self.driver.active(self.buf)
+        self.assertEqual(f"{self.buf.value.decode().strip()},{profile}", expected)
+
+    def check_stop(self, expected=PROFILES):
+        self.assertGreater(self.driver.show(self.buf), 0)
+        self.control.write_bytes(self.buf.value)
+        self.assertEqual(state.read_control(self.control.parent, state.POWER), expected)
+        self.assertEqual(state.run(state.save), 0)
+        self.assertEqual(json.loads(self.path.read_text())["values"], expected)
+
+    def test_one_snapshot_even_if_firmware_read_fails(self):
+        for on_ac in (False, True):
+            for failed_read in (1, 2):
+                with self.subTest(on_ac=on_ac, failed_read=failed_read):
+                    self.start(not on_ac)
+                    reads = self.driver.transition(on_ac, failed_read, 0, 0)
+                    self.check_active("70,80,5" if on_ac else "20,30,6")
+                    self.check_stop()
+                    self.assertEqual(reads, 1)
+
+    def test_failed_switch_preserves_both_profiles_until_retry(self):
+        for on_ac in (False, True):
+            for failure in ("profile", "fan"):
+                with self.subTest(on_ac=on_ac, failure=failure):
+                    self.start(not on_ac)
+                    self.driver.transition(on_ac, 0, failure == "profile", failure == "fan")
+                    # Turbo is never a legal rollback on battery. Use automatic fans.
+                    if on_ac:
+                        self.check_active("20,30,6")
+                    elif failure == "fan":
+                        self.check_active("0,0,6")
+                    self.check_stop()
+                    self.check_stop()
+                    self.driver.transition(on_ac, 0, 0, 0)
+                    self.check_active("70,80,5" if on_ac else "20,30,6")
+                    self.check_stop()
+                    # The next successful apply must resume live capture.
+                    self.driver.firmware_change(1)
+                    expected = PROFILES.copy()
+                    expected[5 if on_ac else 2] = 1
+                    self.check_stop(expected)
+
+    def test_rollback_uses_latest_unsaved_settings(self):
+        self.start(False)
+        self.assertGreater(self.driver.set_fans(b"35,40"), 0)
+        self.driver.transition(True, 0, 0, 1)
+        self.check_active("35,40,6")
+        self.check_stop([35, 40, 6, 70, 80, 5])
+
+    def test_no_snapshot_for_rollback(self):
+        self.start(True)
+        self.driver.transition(False, 1, 0, 1)
+        self.check_active("0,0,6")
+        self.check_stop()
+
+    def test_rollback_failure_and_next_unplug(self):
+        self.start(False)
+        self.driver.transition(True, 0, 2, 1)
+        self.check_active("0,0,5")
+        self.check_stop()
+        self.driver.transition(False, 0, 0, 0)
+        self.check_active("20,30,6")
+        self.check_stop()
+
+    def test_legal_rollback_on_unplug(self):
+        profiles = [20, 30, 6, 70, 80, 1]
+        self.start(True, profiles)
+        self.driver.transition(False, 0, 0, 1)
+        self.check_active("70,80,1")
+        self.check_stop(profiles)
+
+    def test_explicit_changes_do_not_import_rolled_back_fields(self):
+        self.start(False)
+        self.driver.transition(True, 0, 0, 1)
+        self.assertGreater(self.driver.set_fans(b"45,55"), 0)
+        self.check_stop([20, 30, 6, 45, 55, 5])
+        self.assertEqual(self.driver.set_profile(1), 0)
+        self.check_stop([20, 30, 6, 45, 55, 1])
+
+        self.start(False)
+        self.driver.transition(True, 0, 0, 1)
+        self.assertEqual(self.driver.set_profile(1), 0)
+        self.check_stop([20, 30, 6, 70, 80, 1])
+        self.assertEqual(self.driver.hotkey(), 0)
+        self.check_stop([20, 30, 6, 70, 80, 4])
+
+    def test_explicit_pair_replaces_pending_target(self):
+        self.start(True)
+        self.driver.transition(False, 0, 1, 0)
+        self.assertGreater(self.driver.store(b"10,15,1,55,60,4"), 0)
+        self.check_active("10,15,1")
+        self.check_stop([10, 15, 1, 55, 60, 4])
