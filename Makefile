@@ -8,8 +8,7 @@ MDIR  := /lib/modules/$(KVER)/kernel/drivers/platform/x86
 MODNAME := linuwu_sense
 REAL_USER := $(shell echo $${SUDO_USER:-$$(whoami)})
 REAL_HOME := $(shell getent passwd $(REAL_USER) | cut -d: -f6)
-PKGVER  := $(shell sed -n 's/^PACKAGE_VERSION="\(.*\)"/\1/p' dkms.conf)
-SRCDIR  := /usr/src/$(MODNAME)-$(PKGVER)
+PKGVER  := $(shell sed -n 's/^PACKAGE_VERSION="\([0-9.]*\)"$$/\1/p' dkms.conf)
 
 all:
 	$(MAKE) --no-print-directory -f "$(KDIR)/Makefile" M="$(PWD)" modules
@@ -69,10 +68,27 @@ uninstall:
 	fi
 	@sudo rm -f /etc/tmpfiles.d/$(MODNAME).conf
 	@sudo rm -f $(MDIR)/$(MODNAME).ko
-	-sudo dkms remove -m $(MODNAME) -v $(PKGVER) --all
-	@sudo rm -rf $(SRCDIR)
+	sudo make dkms-remove
 	@sudo depmod -a
 	@echo "Uninstalled $(MODNAME) and cleaned up related configuration."
+
+# All installers use this target as root. DKMS sources dkms.conf and runs
+# the build scripts on future kernel upgrades. Never preserve checkout owners.
+.PHONY: dkms-stage dkms-add dkms-remove
+dkms-stage:
+	bash ./dkms-source.sh stage
+
+dkms-add: dkms-stage
+	dkms add -m $(MODNAME) -v $(PKGVER)
+
+dkms-remove:
+	bash ./dkms-source.sh remove
+
+# Refuse ambiguous installations before changing the running system.
+.PHONY: check-dkms-source
+install: check-dkms-source
+check-dkms-source:
+	@bash ./dkms-source.sh check
 
 # Installs via DKMS, so the module is automatically rebuilt for every
 # future kernel upgrade instead of only working for $(KVER) as of today.
@@ -80,11 +96,7 @@ install:
 	@command -v dkms >/dev/null 2>&1 || { echo "dkms not found. Install it first (e.g. sudo apt install dkms)."; exit 1; }
 	@sudo rmmod acer_wmi 2>/dev/null || true
 	@echo "blacklist acer_wmi" | sudo tee /etc/modprobe.d/blacklist-acer_wmi.conf > /dev/null
-	-sudo dkms remove -m $(MODNAME) -v $(PKGVER) --all
-	@sudo rm -rf $(SRCDIR)
-	sudo mkdir -p $(SRCDIR)
-	sudo cp -a dkms.conf dkms-sign.sh Makefile src $(SRCDIR)/
-	sudo find $(SRCDIR)/src \( -name '*.o' -o -name '*.ko' -o -name '*.mod*' -o -name '*.cmd' -o -name 'Module.symvers' -o -name 'modules.order' \) -delete
+	sudo make dkms-stage
 	sudo dkms add -m $(MODNAME) -v $(PKGVER)
 	sudo dkms build -m $(MODNAME) -v $(PKGVER)
 	sudo dkms install -m $(MODNAME) -v $(PKGVER) --force

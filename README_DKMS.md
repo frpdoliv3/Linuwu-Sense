@@ -39,21 +39,21 @@ The script will guide you through the installation process and provide options f
 
 ### Method 2: Manual Installation
 
-If you prefer to install manually, follow these steps while in the directtory that contains `dkms.conf`:
+Run these commands from the project root for a fresh installation.
 
-1. **Add the module to DKMS:**
+1. **Stage and register the module with DKMS**
+
    ```bash
-   sudo dkms add "$(pwd)" 
+   sudo make dkms-add
    ```
-   In the output, note the version in the end, for instance if the output is:
-   ```bash
-   Creating symlink /var/lib/dkms/linuwu-sense/0.1.0/source -> /usr/src/linuwu-sense-0.1.0
-   ```
-   then version is `0.1.0`.
+
+   This installs only the required source and build files with root ownership under `/usr/src/linuwu_sense-1.0`. Adding a checkout directly can preserve user ownership of scripts used for future privileged rebuilds.
+
+   Reinstallation recognizes both `linuwu-sense` (1.0 or 1.0.0) and `linuwu_sense` (1.0). It replaces registered sources with root-owned files before retiring old registrations. If a source directory has no matching registration, inspect it and move it aside manually. The installer will leave it alone.
 
 2. **Install the module:**
    ```bash
-   sudo dkms install -m linuwu-sense -v 0.1.0
+   sudo dkms install -m linuwu_sense -v 1.0
    ```
 
 3. **Unload the stock driver and load the new one:**
@@ -109,18 +109,17 @@ To uninstall the drivers:
 
 2. **Manual uninstallation:**
    ```bash
-   # Remove the module from DKMS
-   sudo dkms remove -m linuwu-sense -v 0.1.0 --all
-   
    # Stop and disable the service
    sudo systemctl stop linuwu_sense.service
    sudo systemctl disable linuwu_sense.service
+
+   # Remove the module from DKMS from the project root
+   sudo make dkms-remove
 
    # Remove installed files
    sudo rm -f /etc/modprobe.d/blacklist-acer_wmi.conf
    sudo rm -f /etc/modules-load.d/linuwu_sense.conf
    sudo rm -f /etc/systemd/system/linuwu_sense.service
-   sudo rm -rf /usr/src/linuwu_sense-0.1.0
 
    # Apply changes to systemd
    sudo systemctl daemon-reload
@@ -143,7 +142,7 @@ If you encounter issues:
 
 If there are other kernels installed, you may need to install the driver for those kernels manually:
 ```bash
-sudo dkms install linuwu-sense/0.1.0 -k <kernel_version>
+sudo dkms install linuwu_sense/1.0 -k <kernel_version>
 ```
 Or wait for a new system update to the kernels, it should trigger the installation of all DKMS modules automatically.
 

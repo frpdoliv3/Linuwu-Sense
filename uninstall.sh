@@ -13,8 +13,9 @@ BLUE='\033[0;34m'
 NC='\033[0m' # No Color
 
 # Script variables
-PACKAGE_NAME="linuwu-sense"
-PACKAGE_VERSION="1.0.0"
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+PACKAGE_NAME="linuwu_sense"
+PACKAGE_VERSION=$(sed -n 's/^PACKAGE_VERSION="\(.*\)"/\1/p' dkms.conf)
 MODULE_NAME="linuwu_sense"
 SERVICE_NAME="linuwu_sense.service"
 REAL_USER=$(echo ${SUDO_USER:-$(whoami)})
@@ -84,8 +85,8 @@ unload_modules() {
 remove_dkms() {
     print_status "Removing DKMS installation..."
     
-    if dkms status | grep -q "$PACKAGE_NAME"; then
-        dkms remove "$PACKAGE_NAME/$PACKAGE_VERSION" --all
+    if bash ./dkms-source.sh registered; then
+        make dkms-remove
         print_success "DKMS installation removed"
     else
         print_warning "No DKMS installation found"
@@ -178,7 +179,7 @@ verify_uninstallation() {
     fi
     
     # Check if DKMS installation is removed
-    if ! dkms status | grep -q "$PACKAGE_NAME"; then
+    if ! bash ./dkms-source.sh registered; then
         print_success "DKMS installation is removed"
     else
         print_error "DKMS installation still exists"

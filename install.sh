@@ -13,8 +13,9 @@ BLUE='\033[0;34m'
 NC='\033[0m' # No Color
 
 # Script variables
-PACKAGE_NAME="linuwu-sense"
-PACKAGE_VERSION="1.0.0"
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+PACKAGE_NAME="linuwu_sense"
+PACKAGE_VERSION=$(sed -n 's/^PACKAGE_VERSION="\(.*\)"/\1/p' dkms.conf)
 MODULE_NAME="linuwu_sense"
 SERVICE_NAME="linuwu_sense.service"
 REAL_USER=$(echo ${SUDO_USER:-$(whoami)})
@@ -82,15 +83,11 @@ check_dependencies() {
 backup_existing() {
     print_status "Checking for existing installation..."
     
-    if dkms status | grep -q "$PACKAGE_NAME"; then
+    if bash ./dkms-source.sh registered; then
         print_warning "Existing DKMS installation found"
         read -p "Do you want to remove the existing installation? (y/N): " -n 1 -r
         echo
-        if [[ $REPLY =~ ^[Yy]$ ]]; then
-            print_status "Removing existing DKMS installation..."
-            dkms remove "$PACKAGE_NAME/$PACKAGE_VERSION" --all
-            print_success "Existing installation removed"
-        else
+        if [[ ! $REPLY =~ ^[Yy]$ ]]; then
             print_error "Installation aborted"
             exit 1
         fi
@@ -134,7 +131,7 @@ install_dkms_module() {
     print_status "Installing DKMS module..."
     
     # Add module to DKMS
-    dkms add "$(pwd)"
+    make dkms-add
     
     # Build and install module
     dkms build "$PACKAGE_NAME/$PACKAGE_VERSION"
@@ -324,6 +321,7 @@ main() {
     
     check_root
     check_dependencies
+    bash ./dkms-source.sh check
     backup_existing
     unload_conflicting_modules
     install_dkms_module

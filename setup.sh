@@ -58,10 +58,6 @@ is_module_installed() {
 
 # Get current driver name and version
 get_name_and_version() {
-  local PACKAGE_NAME
-  local PACKAGE_VERSION
-  local SOURCE_DIR
-  local dir
 
   if ! is_command_available dkms; then
     pause
@@ -69,23 +65,17 @@ get_name_and_version() {
   fi
 
   if [ -f "dkms.conf" ]; then
-    eval "$(grep PACKAGE dkms.conf)"
-    MODULE_VERSION="$PACKAGE_VERSION"
-    MODULE_NAME="$PACKAGE_NAME"
+    MODULE_VERSION=$(sed -n 's/^PACKAGE_VERSION="\(.*\)"/\1/p' dkms.conf)
+    MODULE_NAME="linuwu_sense"
   else
     echo -e "${RED}dkms.conf file not found, quitting...${NC}"
     exit 1
   fi
 
-  if is_module_installed "${MODULE_NAME}"; then
-    if dkms status | grep -q "${MODULE_NAME}"; then
-      SOURCE_DIR="/usr/src/${MODULE_NAME}-"
-      for dir in "${SOURCE_DIR}"*; do
-        CURRENT_VERSION="${dir#${SOURCE_DIR}}"
-      done
-    else
-      LEGACY="Found"
-    fi
+  if bash ./dkms-source.sh registered; then
+    CURRENT_VERSION="$MODULE_VERSION"
+  elif is_module_installed "${MODULE_NAME}"; then
+    LEGACY="Found"
   fi
   return 0
 }
@@ -181,7 +171,7 @@ uninstall() {
   fi
 
   # Uninstall DKMS drivers
-  dkms remove -m "${MODULE_NAME}" -v "${MODULE_VERSION}" --all && exit_code=0 || exit_code=$?
+  make dkms-remove && exit_code=0 || exit_code=$?
 
   if [ $exit_code -ne 0 ]; then
     echo -e "${RED}Error: Failed to uninstall DKMS drivers!${NC}"
@@ -192,7 +182,6 @@ uninstall() {
     "${MODULE_BLACKLIST_FILE}"
     "${MODULE_LOAD_FILE}"
     "${SERVICE_DIR}/${SERVICE_NAME}"
-    "/usr/src/${MODULE_NAME}-${MODULE_VERSION}"
   )
 
   # Remove current installed files
@@ -228,8 +217,8 @@ install_drivers() {
 
   echo -e "${YELLOW}Installing DKMS drivers...${NC}"
 
-  dkms add $(pwd)
-  dkms install -m "${MODULE_NAME}" -v "${MODULE_VERSION}"
+  make dkms-add || return 1
+  dkms install -m "${MODULE_NAME}" -v "${MODULE_VERSION}" || return 1
 
   echo ""
   echo -e "${RED}****             ATTENTION!!!            ****${NC}"
@@ -311,6 +300,8 @@ perform_install() {
   local is_update=$2
   local result=1
 
+  bash ./dkms-source.sh check || return 1
+
   # If this is an update/reinstall, perform cleanup first
   if [ "$is_update" = true ]; then
     echo -e "${BLUE}Performing cleanup before installation...${NC}"
@@ -382,6 +373,7 @@ main_menu() {
 
   # Check and elevate privileges if needed
   check_root
+  cd -- "$LOCAL_DIR"
 
   # Perform initial system check
   check_system
