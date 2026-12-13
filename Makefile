@@ -89,12 +89,9 @@ uninstall:
 
 # All installers use this target as root. DKMS sources dkms.conf and runs
 # the build scripts on future kernel upgrades. Never preserve checkout owners.
-.PHONY: dkms-stage dkms-add dkms-remove
-dkms-stage:
-	bash ./dkms-source.sh stage
-
-dkms-add: dkms-stage
-	dkms add -m $(MODNAME) -v $(PKGVER)
+.PHONY: dkms-add dkms-remove
+dkms-add:
+	bash ./dkms-source.sh add
 
 dkms-remove:
 	bash ./dkms-source.sh remove
@@ -110,11 +107,10 @@ check-dkms-source:
 install:
 	@command -v dkms >/dev/null 2>&1 || { echo "dkms not found. Install it first (e.g. sudo pacman -S dkms linux-lts-headers)."; exit 1; }
 	@test -x /usr/bin/python3 || { echo "Python 3 is required for state persistence."; exit 1; }
+	sudo make dkms-add
 	if systemctl is-active --quiet linuwu_sense.service; then sudo systemctl stop linuwu_sense.service; fi
 	@sudo rmmod acer_wmi 2>/dev/null || true
 	@echo "blacklist acer_wmi" | sudo tee /etc/modprobe.d/blacklist-acer_wmi.conf > /dev/null
-	sudo make dkms-stage
-	sudo dkms add -m $(MODNAME) -v $(PKGVER)
 	sudo dkms build -m $(MODNAME) -v $(PKGVER) -k $(KVER)
 	sudo dkms install -m $(MODNAME) -v $(PKGVER) -k $(KVER) --force
 	@echo "$(MODNAME)" | sudo tee /etc/modules-load.d/$(MODNAME).conf > /dev/null

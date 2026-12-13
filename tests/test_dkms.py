@@ -39,6 +39,9 @@ if [[ $1 == remove ]]; then
     grep -Fxq "PACKAGE_NAME=\\"$3\\"" "sources/$3-$5/dkms.conf"
     grep -Fxq "PACKAGE_VERSION=\\"$5\\"" "sources/$3-$5/dkms.conf"
     unlink "db/$3/$5/source"
+elif [[ $1 == add ]]; then
+    mkdir -p "db/$3/$5"
+    ln -s "$PWD/sources/$3-$5" "db/$3/$5/source"
 fi
 """)
 
@@ -96,6 +99,36 @@ fi
         self.execute("make", "dkms-remove")
         self.assertTrue(marker.exists())
         self.assertFalse(self.log.exists())
+
+    def test_failed_add_can_be_retried_and_removed(self):
+        (self.root / "dkms").rename(self.root / "working-dkms")
+        self.stub("dkms", """[[ $1 == add && -d sources/$3-$5 ]] || exit 2
+echo "$*" >> calls
+exit 1
+""")
+        self.execute("make", "dkms-add", success=False)
+        self.assertEqual(self.log.read_text().strip(), "add -m linuwu_sense -v 1.0")
+        self.assertFalse(self.current.exists())
+        (self.root / "working-dkms").replace(self.root / "dkms")
+        self.execute("make", "dkms-add")
+        self.assertTrue((self.db / "linuwu_sense/1.0/source").samefile(self.current))
+        self.execute("make", "dkms-remove")
+        self.assertFalse(self.current.exists())
+
+    def test_failed_add_keeps_partial_registration(self):
+        (self.root / "dkms").rename(self.root / "working-dkms")
+        self.stub("dkms", './working-dkms "$@"\nexit 1')
+        self.execute("make", "dkms-add", success=False)
+        self.assertTrue((self.db / "linuwu_sense/1.0/source").samefile(self.current))
+
+    def test_failed_add_leaves_replacement_directory_alone(self):
+        self.stub("dkms", """mv "sources/$3-$5" saved
+mkdir "sources/$3-$5"
+touch "sources/$3-$5/keep"
+exit 1
+""")
+        self.execute("make", "dkms-add", success=False)
+        self.assertTrue((self.current / "keep").exists())
 
     def test_bad_link_aborts_before_modification(self):
         existing = self.register("linuwu_sense")
