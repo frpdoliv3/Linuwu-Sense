@@ -3600,7 +3600,7 @@ static acpi_status __init
      acpi_status status;
      u64 result;
      u8 val;
-       if (sscanf(buf, "%hhd", &val) != 1)
+     if (memchr(buf, '\0', count) || kstrtou8(buf, 10, &val))
          return -EINVAL;
        if ((val != 0) && (val != 10) && (val != 20) && (val != 30))
          return -EINVAL;
@@ -3772,7 +3772,7 @@ static acpi_status __init
                                              struct device_attribute *attr,
                                              const char *buf, size_t count) {
      u8 val;
-       if (sscanf(buf, "%hhd", &val) != 1)
+     if (memchr(buf, '\0', count) || kstrtou8(buf, 10, &val))
          return -EINVAL;
  
        if ((val != 0) && (val != 1))
@@ -3808,7 +3808,7 @@ static acpi_status __init
                                              struct device_attribute *attr,
                                              const char *buf, size_t count) {
      u8 val;
-       if (sscanf(buf, "%hhd", &val) != 1)
+     if (memchr(buf, '\0', count) || kstrtou8(buf, 10, &val))
          return -EINVAL;
        
      if ((val != 0) && (val != 1))
@@ -3834,6 +3834,10 @@ static acpi_status __init
      
      acpi_status status;
  
+     if (t_cpu_fan_speed < 0 || t_cpu_fan_speed > 100 ||
+         t_gpu_fan_speed < 0 || t_gpu_fan_speed > 100)
+         return AE_BAD_PARAMETER;
+
      if (t_cpu_fan_speed == 100 && t_gpu_fan_speed == 100) {
          pr_info("MAX FAN MODE!\n");
          status = WMI_gaming_execute_u64(ACER_WMID_SET_GAMING_FAN_BEHAVIOR_METHODID, 0x820009, NULL);
@@ -3930,16 +3934,11 @@ static acpi_status __init
      char input[9];
      char *token;
      char* input_ptr = input;
-     size_t len = min(count, sizeof(input) - 1);
-     strscpy(input, buf, sizeof(input));
- 
-     if(input[len-1] == '\n'){
-         input[len-1] = '\0';
-     } else {
-         input[len] = '\0';
-     }
- 
- 
+     if (!count || count >= sizeof(input) || memchr(buf, '\0', count))
+         return -EINVAL;
+     memcpy(input, buf, count);
+     input[count] = '\0';
+
      token = strsep(&input_ptr, ",");
      if (!token || kstrtoint(token, 10, &t_cpu_fan_speed) || t_cpu_fan_speed < 0 || t_cpu_fan_speed > 100) {
          pr_err("Invalid CPU speed value.\n");
@@ -3947,7 +3946,7 @@ static acpi_status __init
      }
  
      token = strsep(&input_ptr, ",");
-     if (!token || kstrtoint(token, 10, &t_gpu_fan_speed) || t_gpu_fan_speed < 0 || t_gpu_fan_speed > 100) {
+     if (input_ptr || !token || kstrtoint(token, 10, &t_gpu_fan_speed) || t_gpu_fan_speed < 0 || t_gpu_fan_speed > 100) {
          pr_err("Invalid GPU speed value.\n");
          return -EINVAL;
      }
@@ -4165,7 +4164,7 @@ static acpi_status __init
      acpi_status status;
      u64 result;
      u8 val;
-       if (sscanf(buf, "%hhd", &val) != 1)
+     if (memchr(buf, '\0', count) || kstrtou8(buf, 10, &val))
          return -EINVAL;
        if ((val != 0) && (val != 1))
          return -EINVAL;
@@ -4207,7 +4206,7 @@ static acpi_status __init
      acpi_status status;
      u64 result;
      u8 val;
-       if (sscanf(buf, "%hhd", &val) != 1)
+     if (memchr(buf, '\0', count) || kstrtou8(buf, 10, &val))
          return -EINVAL;
        if ((val != 0) && (val != 1))
          return -EINVAL;
@@ -4246,7 +4245,7 @@ static acpi_status __init
      acpi_status status;
      u64 result;
      u8 val;
-       if (sscanf(buf, "%hhd", &val) != 1)
+     if (memchr(buf, '\0', count) || kstrtou8(buf, 10, &val))
          return -EINVAL;
        if ((val != 0) && (val != 1))
          return -EINVAL;
@@ -4640,16 +4639,11 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out){
      char input_buf[30];
      char *token;
      char *input_ptr = input_buf;
-     size_t len = min(count, sizeof(input_buf) - 1);
- 
-     strscpy(input_buf, buf, sizeof(input_buf));
- 
-     if(input_buf[len-1] == '\n'){
-         input_buf[len-1] = '\0';
-     } else {
-         input_buf[len] = '\0';
-     }
- 
+     if (!count || count >= sizeof(input_buf) || memchr(buf, '\0', count))
+         return -EINVAL;
+     memcpy(input_buf, buf, count);
+     input_buf[count] = '\0';
+
      token = strsep(&input_ptr, ",");
      if (!token || kstrtoint(token, 10, &mode) || mode < 0 || mode > 7) {
          pr_err("Invalid mode value.\n");
@@ -4687,7 +4681,7 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out){
      }
  
      token = strsep(&input_ptr, ",");
-     if (!token || kstrtoint(token, 10, &blue) || blue < 0 || blue > 255) {
+     if (input_ptr || !token || kstrtoint(token, 10, &blue) || blue < 0 || blue > 255) {
          pr_err("Invalid blue value.\n");
          return -EINVAL;
      }
@@ -4901,20 +4895,16 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out){
  
  static ssize_t per_zoned_rgb_kb_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count) {
      int i = 0;
-     size_t len;
      char *token;
      char str_buf[34];
      struct per_zone_color colors;
      char *input_ptr = str_buf;
-     len = min(count, sizeof(str_buf) - 1);
-     strscpy(str_buf, buf, sizeof(str_buf));
-     if(str_buf[len-1] == '\n'){
-         str_buf[len-1] = '\0';
-     } else {
-         str_buf[len] = '\0';
-     }
- 
      acpi_status status;
+
+     if (!count || count >= sizeof(str_buf) || memchr(buf, '\0', count))
+         return -EINVAL;
+     memcpy(str_buf, buf, count);
+     str_buf[count] = '\0';
  
      /* zone1,zone2,zone3,zone4 */
      
@@ -4930,7 +4920,7 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out){
          i++;
      }
  
-     if (!token || kstrtoint(token, 10, &colors.brightness) || colors.brightness < 0 || colors.brightness > 100) {
+     if (i != 4 || input_ptr || !token || kstrtoint(token, 10, &colors.brightness) || colors.brightness < 0 || colors.brightness > 100) {
          pr_err("Invalid brightness value.\n");
          return -EINVAL;
      }
