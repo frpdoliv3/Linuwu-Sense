@@ -1838,20 +1838,21 @@ static struct quirk_entry quirk_acer_nitro = {
          return status;
  
      obj = output2.pointer;
- 
+
      if (!obj)
          return AE_ERROR;
      else if (obj->type != ACPI_TYPE_BUFFER) {
          kfree(obj);
          return AE_ERROR;
      }
-     if (obj->buffer.length != 4) {
+     if (!obj->buffer.pointer || obj->buffer.length != 4) {
          pr_warn("Unknown buffer length %d\n", obj->buffer.length);
          kfree(obj);
          return AE_ERROR;
      }
  
-     return_value = *((struct wmid3_gds_return_value *)obj->buffer.pointer);
+     /* The set response contains only the status prefix of a get response. */
+     memcpy(&return_value, obj->buffer.pointer, 4);
      kfree(obj);
  
      if (return_value.error_code || return_value.ec_return_value)
@@ -1964,33 +1965,41 @@ static struct quirk_entry quirk_acer_nitro = {
   * WMID ApgeAction interface
   */
  
+ /* Commands without output may return nothing. Never treat a missing
+  * query result as a successful read of zero. */
+ static acpi_status acer_decode_wmi_result(const union acpi_object *obj, u64 *out)
+ {
+     if (!obj)
+         return AE_ERROR;
+     if (obj->type == ACPI_TYPE_INTEGER) {
+         *out = obj->integer.value;
+         return AE_OK;
+     }
+     if (obj->type != ACPI_TYPE_BUFFER || !obj->buffer.pointer)
+         return AE_ERROR;
+     if (obj->buffer.length == sizeof(u32))
+         *out = get_unaligned_le32(obj->buffer.pointer);
+     else if (obj->buffer.length == sizeof(u64))
+         *out = get_unaligned_le64(obj->buffer.pointer);
+     else
+         return AE_ERROR;
+     return AE_OK;
+ }
+
  static acpi_status
  WMI_apgeaction_execute_u64(u32 method_id, u64 in, u64 *out){
      struct acpi_buffer input = { (acpi_size) sizeof(u64), (void *)(&in) };
      struct acpi_buffer result = { ACPI_ALLOCATE_BUFFER, NULL };
      union acpi_object *obj;
-     u64 tmp = 0;
      acpi_status status;
      status = wmi_evaluate_method(WMID_GUID3, 0, method_id, &input, &result);
  
      if (ACPI_FAILURE(status))
          return status;
      obj = (union acpi_object *) result.pointer;
- 
-     if (obj) {
-         if (obj->type == ACPI_TYPE_BUFFER) {
-             if (obj->buffer.length == sizeof(u32))
-                 tmp = *((u32 *) obj->buffer.pointer);
-             else if (obj->buffer.length == sizeof(u64))
-                 tmp = *((u64 *) obj->buffer.pointer);
-         } else if (obj->type == ACPI_TYPE_INTEGER) {
-             tmp = (u64) obj->integer.value;
-         }
-     }
- 
      if (out)
-         *out = tmp;
- 
+         status = acer_decode_wmi_result(obj, out);
+
      kfree(result.pointer);
  
      return status;
@@ -2005,7 +2014,6 @@ static struct quirk_entry quirk_acer_nitro = {
      struct acpi_buffer input = { (acpi_size) sizeof(u64), (void *)(&in) };
      struct acpi_buffer result = { ACPI_ALLOCATE_BUFFER, NULL };
      union acpi_object *obj;
-     u64 tmp = 0;
      acpi_status status;
  
      status = wmi_evaluate_method(WMID_GUID4, 0, method_id, &input, &result);
@@ -2013,21 +2021,9 @@ static struct quirk_entry quirk_acer_nitro = {
      if (ACPI_FAILURE(status))
          return status;
      obj = (union acpi_object *) result.pointer;
- 
-     if (obj) {
-         if (obj->type == ACPI_TYPE_BUFFER) {
-             if (obj->buffer.length == sizeof(u32))
-                 tmp = *((u32 *) obj->buffer.pointer);
-             else if (obj->buffer.length == sizeof(u64))
-                 tmp = *((u64 *) obj->buffer.pointer);
-         } else if (obj->type == ACPI_TYPE_INTEGER) {
-             tmp = (u64) obj->integer.value;
-         }
-     }
- 
      if (out)
-         *out = tmp;
- 
+         status = acer_decode_wmi_result(obj, out);
+
      kfree(result.pointer);
  
      return status;
@@ -2049,13 +2045,15 @@ static struct quirk_entry quirk_acer_nitro = {
          return -EIO;
  
      obj = result.pointer;
-     if (obj && out) {
+     if (!obj || !out) {
+         ret = -ENOMSG;
+     } else {
          switch (obj->type) {
          case ACPI_TYPE_INTEGER:
              *out = obj->integer.value;
              break;
          case ACPI_TYPE_BUFFER:
-             if (obj->buffer.length < sizeof(*out))
+             if (!obj->buffer.pointer || obj->buffer.length < sizeof(*out))
                  ret = -ENOMSG;
              else
                  *out = get_unaligned_le64(obj->buffer.pointer);
@@ -2966,7 +2964,7 @@ static struct quirk_entry quirk_acer_nitro = {
                  }
              }
 
-             if (platform_profile_device)
+             if (platform_profile_support)
                  platform_profile_notify(platform_profile_device);
 
              return 0;
@@ -3033,7 +3031,8 @@ static struct quirk_entry quirk_acer_nitro = {
          if (tp != acer_predator_v4_max_perf)
              last_non_turbo_profile = tp;
  
-         platform_profile_notify(platform_profile_device);
+         if (platform_profile_support)
+             platform_profile_notify(platform_profile_device);
      }
  
      return 0;
@@ -3245,6 +3244,7 @@ static struct quirk_entry quirk_acer_nitro = {
  
  static void acer_rfkill_exit(void)
  {
+     rfkill_inited = false;
      if ((ec_raw_mode || !wmi_has_guid(ACERWMID_EVENT_GUID)) &&
          has_cap(ACER_CAP_WIRELESS | ACER_CAP_BLUETOOTH | ACER_CAP_THREEG))
          cancel_delayed_work_sync(&acer_rfkill_work);
@@ -3278,8 +3278,8 @@ static void acer_wmi_notify(union acpi_object *obj, void *context)
          pr_warn("Unknown response received %d\n", obj->type);
          return;
      }
-     if (obj->buffer.length != 8) {
-         pr_warn("Unknown buffer length %d\n", obj->buffer.length);
+     if (!obj->buffer.pointer || obj->buffer.length != sizeof(return_value)) {
+         pr_warn("Invalid hotkey event buffer\n");
          return;
      }
  
@@ -3300,6 +3300,8 @@ static void acer_wmi_notify(union acpi_object *obj, void *context)
              switch (key->keycode) {
              case KEY_WLAN:
              case KEY_BLUETOOTH:
+                 if (!rfkill_inited)
+                     break;
                  if (has_cap(ACER_CAP_WIRELESS))
                      rfkill_set_sw_state(wireless_rfkill,
                          !(device_state & ACER_WMID3_GDS_WIRELESS));
@@ -3666,12 +3668,11 @@ static acpi_status __init
      
      obj = output.pointer;
  
-       if (!obj || obj->type != ACPI_TYPE_BUFFER || obj->buffer.length != 8) {
-         pr_err("Unexpected output format getting battery health status, buffer "
-                "length:%d\n",
-                obj->buffer.length);
+     if (!obj || obj->type != ACPI_TYPE_BUFFER || !obj->buffer.pointer ||
+         obj->buffer.length != 8) {
+         pr_err("Invalid battery firmware response (expected 8 bytes)\n");
          goto failed;
-       }
+     }
      
        ret = *((struct get_battery_health_control_status_output *)obj->buffer.pointer);
      
@@ -3722,12 +3723,11 @@ static acpi_status __init
      
      obj = output.pointer;
  
-       if (!obj || obj->type != ACPI_TYPE_BUFFER || obj->buffer.length != 4) {
-         pr_err("Unexpected output format getting battery health status, buffer "
-                "length:%d\n",
-                obj->buffer.length);
+     if (!obj || obj->type != ACPI_TYPE_BUFFER || !obj->buffer.pointer ||
+         obj->buffer.length != 4) {
+         pr_err("Invalid battery firmware response (expected 4 bytes)\n");
          goto failed;
-       }
+     }
      
        ret = *((struct set_battery_health_control_output  *)obj->buffer.pointer);
      
@@ -4500,15 +4500,9 @@ static acpi_status __init
 
      obj = (union acpi_object *) output.pointer;
 
-     if (obj) {
-         if (obj->type == ACPI_TYPE_BUFFER) {
-             if (obj->buffer.length == sizeof(u32))
-                 resp = *((u32 *) obj->buffer.pointer);
-             else if (obj->buffer.length == sizeof(u64))
-                 resp = *((u64 *) obj->buffer.pointer);
-         } else if (obj->type == ACPI_TYPE_INTEGER) {
-             resp = (u64) obj->integer.value;
-         }
+     if (obj && ACPI_FAILURE(acer_decode_wmi_result(obj, &resp))) {
+         kfree(obj);
+         return AE_ERROR;
      }
 
      if(resp != 0){
@@ -4573,12 +4567,11 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out){
      
      obj = output.pointer;
  
-       if (!obj || obj->type != ACPI_TYPE_BUFFER || obj->buffer.length != 16) {
-         pr_err("Unexpected output format getting kb zone status, buffer "
-                "length:%d\n",
-                obj->buffer.length);
+     if (!obj || obj->type != ACPI_TYPE_BUFFER || !obj->buffer.pointer ||
+         obj->buffer.length != 16) {
+         pr_err("Invalid keyboard firmware response (expected 16 bytes)\n");
          goto failed;
-       }
+     }
  
        *out = *((struct get_four_zoned_kb_output  *)obj->buffer.pointer);
  
