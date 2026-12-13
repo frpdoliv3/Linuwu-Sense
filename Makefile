@@ -53,6 +53,18 @@ install-state:
 	install -o root -g root -m 0644 linuwu_sense.service /etc/systemd/system/
 
 uninstall:
+	@set -e; unit=linuwu_sense.service; \
+	state=$$(sudo systemctl show --property=LoadState --value "$$unit"); \
+	case "$$state" in \
+		not-found) ;; \
+		loaded) \
+			sudo systemctl stop "$$unit"; \
+			if sudo systemctl is-failed --quiet "$$unit"; then \
+				echo "State service failed. Check journalctl -u $$unit before retrying." >&2; exit 1; \
+			fi; \
+			sudo systemctl disable "$$unit" ;; \
+		*) echo "Cannot safely remove $$unit (LoadState=$$state)" >&2; exit 1 ;; \
+	esac
 	@echo "Removing Turbo OSD popup service for $(REAL_USER)..."
 	@uid=$$(id -u $(REAL_USER) 2>/dev/null); \
 	if [ -n "$$uid" ]; then \
@@ -66,8 +78,6 @@ uninstall:
 	@sudo -u $(REAL_USER) rm -f $(REAL_HOME)/.local/share/linuwu-sense/penguin_sense.py
 	@sudo rm -f /etc/modules-load.d/$(MODNAME).conf
 	@sudo rm -f /etc/modprobe.d/blacklist-acer_wmi.conf
-	@sudo systemctl stop linuwu_sense.service
-	@sudo systemctl disable linuwu_sense.service
 	@sudo rm -f /etc/systemd/system/linuwu_sense.service /usr/local/lib/linuwu-sense/state.py
 	@sudo systemctl daemon-reload
 	@sudo rmmod $(MODNAME) 2>/dev/null || true
