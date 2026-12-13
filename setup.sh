@@ -74,6 +74,9 @@ get_name_and_version() {
 
   if bash ./dkms-source.sh registered; then
     CURRENT_VERSION="$MODULE_VERSION"
+  elif [[ $? != 1 ]]; then
+    echo "Unable to verify DKMS registrations" >&2
+    exit 1
   elif is_module_installed "${MODULE_NAME}"; then
     LEGACY="Found"
   fi

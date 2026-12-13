@@ -88,8 +88,11 @@ remove_dkms() {
     if bash ./dkms-source.sh registered; then
         make dkms-remove
         print_success "DKMS installation removed"
-    else
+    elif [[ $? == 1 ]]; then
         print_warning "No DKMS installation found"
+    else
+        print_error "Unable to verify DKMS registrations"
+        return 1
     fi
 }
 
@@ -181,12 +184,14 @@ verify_uninstallation() {
     fi
     
     # Check if DKMS installation is removed
-    if ! bash ./dkms-source.sh registered; then
-        print_success "DKMS installation is removed"
-    else
+    if bash ./dkms-source.sh registered; then
         print_error "DKMS installation still exists"
         return 1
+    elif [[ $? != 1 ]]; then
+        print_error "Unable to verify DKMS registrations"
+        return 1
     fi
+    print_success "DKMS installation is removed"
     
     # Check if service is stopped
     if ! systemctl is-active --quiet "$SERVICE_NAME"; then

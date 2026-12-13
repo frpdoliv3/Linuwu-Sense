@@ -95,6 +95,9 @@ backup_existing() {
             print_error "Installation aborted"
             exit 1
         fi
+    elif [[ $? != 1 ]]; then
+        print_error "Unable to verify DKMS registrations"
+        exit 1
     fi
     
     # Check for manual installation
