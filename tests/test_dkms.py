@@ -167,7 +167,8 @@ exec ./working-dkms "$@"
         self.assertTrue((self.db / "linuwu_sense/kernel-6.12-fallback-x86_64").is_dir())
 
     def uninstall_stubs(self, state="not-found", fail_stop=False, failed_save=False):
-        self.stub("sudo", f"""echo "$*" >> privileged
+        self.stub("sudo", f"""if [[ $1 == bash ]]; then exec "$@"; fi
+echo "$*" >> privileged
 case "$1 $2" in
     "systemctl show") echo {state} ;;
     "systemctl stop") exit {int(fail_stop)} ;;
@@ -176,6 +177,38 @@ case "$1 $2" in
 esac
 """)
         return self.root / "privileged"
+
+    def test_removal_preflight_precedes_all_changes(self):
+        log = self.uninstall_stubs()
+        script = Path("uninstall.sh").read_text().split("# Run main function")[0]
+        script += """
+check_root() { :; }
+stop_service() { echo stop >> privileged; exit 1; }
+main
+"""
+        menu = Path("setup.sh").read_text().split("# Start the installer")[0]
+        menu += """
+systemctl() { echo stop >> privileged; exit 1; }
+CURRENT_VERSION=1.0
+uninstall
+"""
+        old = self.register("linuwu-sense", "42.0")
+        for version in ("42.0", "1.0"):
+            if version == "1.0":
+                (self.db / "linuwu-sense/42.0").rename(self.db / "linuwu-sense/1.0")
+            for command in (("make", "uninstall"), ("bash", "-c", script), ("bash", "-c", menu)):
+                result = self.execute(*command, success=False)
+                self.assertIn("DKMS", result.stderr)
+                self.assertFalse(log.exists())
+                self.assertFalse(self.log.exists())
+                self.assertEqual((old / "dkms.conf").read_text(), "UNTRUSTED")
+
+    def test_removal_needs_no_headers(self):
+        self.register("linuwu-sense")
+        self.installed_kernel("linuwu-sense", "6.12-fallback", headers=False)
+        self.uninstall_stubs()
+        self.execute("make", "uninstall")
+        self.assertIn("remove -m linuwu-sense", self.log.read_text())
 
     def test_uninstall_without_unit_is_repeatable(self):
         old = self.register("linuwu-sense")

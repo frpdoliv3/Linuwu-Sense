@@ -229,6 +229,7 @@ main() {
     echo
     
     check_root
+    bash ./dkms-source.sh check-remove
     stop_service
     unload_modules
     remove_dkms

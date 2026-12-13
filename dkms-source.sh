@@ -44,8 +44,9 @@ done
 
 case ${1:-} in
     registered) (( ${#registered[@]} > 0 )) && exit 0 || exit 1 ;;
+    check-remove) exit 0 ;;
     add|remove|check) ;;
-    *) fail "Expected registered, check, add or remove" ;;
+    *) fail "Expected registered, check, check-remove, add or remove" ;;
 esac
 
 # Check every destination before replacing any of them. Never adopt an

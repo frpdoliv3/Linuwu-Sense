@@ -53,6 +53,7 @@ install-state:
 	install -o root -g root -m 0644 linuwu_sense.service /etc/systemd/system/
 
 uninstall:
+	@sudo bash ./dkms-source.sh check-remove
 	@set -e; unit=linuwu_sense.service; \
 	state=$$(sudo systemctl show --property=LoadState --value "$$unit"); \
 	case "$$state" in \
