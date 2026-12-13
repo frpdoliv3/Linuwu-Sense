@@ -190,6 +190,7 @@ uninstall() {
 
   array=(
     "${MODULE_BLACKLIST_FILE}"
+    "/usr/local/lib/linuwu-sense/state.py"
     "${MODULE_LOAD_FILE}"
     "${SERVICE_DIR}/${SERVICE_NAME}"
     "/usr/src/${MODULE_NAME}-${MODULE_VERSION}"
@@ -253,7 +254,7 @@ install_drivers() {
     return 1
   fi
 
-  install_service
+  install_service || return 1
 
   echo "blacklist ${MODULE_BLACKLIST}" > "${MODULE_BLACKLIST_FILE}"
   echo "${MODULE_LOAD}" > "${MODULE_LOAD_FILE}"
@@ -278,7 +279,7 @@ install_service() {
     return 1
   fi
 
-  cp "${SERVICE_NAME}" "${SERVICE_DIR}"
+  make install-state || return 1
 
   # Enable and start the service
   systemctl daemon-reload
@@ -362,6 +363,11 @@ check_system() {
   if ! is_command_available systemctl; then
     echo -e "${RED}Error: systemd is required but not found on this system.${NC}"
     pause
+    exit 1
+  fi
+
+  if [[ ! -x /usr/bin/python3 ]]; then
+    echo "Python 3 is required for state persistence."
     exit 1
   fi
 

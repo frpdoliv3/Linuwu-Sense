@@ -38,6 +38,12 @@ all:
 clean:
 	$(MAKE) --no-print-directory -f "$(KDIR)/Makefile" M="$(PWD)" clean
 
+.PHONY: install-state
+install-state:
+	test -x /usr/bin/python3
+	install -D -o root -g root -m 0644 linuwu_state.py /usr/local/lib/linuwu-sense/state.py
+	install -o root -g root -m 0644 linuwu_sense.service /etc/systemd/system/
+
 uninstall:
 	@echo "Removing Turbo OSD popup service for $(REAL_USER)..."
 	@uid=$$(id -u $(REAL_USER) 2>/dev/null); \
@@ -54,7 +60,7 @@ uninstall:
 	@sudo rm -f /etc/modprobe.d/blacklist-acer_wmi.conf
 	@sudo systemctl stop linuwu_sense.service
 	@sudo systemctl disable linuwu_sense.service
-	@sudo rm -f /etc/systemd/system/linuwu_sense.service
+	@sudo rm -f /etc/systemd/system/linuwu_sense.service /usr/local/lib/linuwu-sense/state.py
 	@sudo systemctl daemon-reload
 	@sudo rmmod $(MODNAME) 2>/dev/null || true
 	@sudo modprobe acer_wmi
@@ -77,7 +83,9 @@ uninstall:
 # Installs via DKMS, so the module is automatically rebuilt for every
 # future kernel upgrade instead of only working for $(KVER) as of today.
 install:
-	@command -v dkms >/dev/null 2>&1 || { echo "dkms not found. Install it first (e.g. sudo apt install dkms)."; exit 1; }
+	@command -v dkms >/dev/null 2>&1 || { echo "dkms not found. Install it first (e.g. sudo pacman -S dkms linux-lts-headers)."; exit 1; }
+	@test -x /usr/bin/python3 || { echo "Python 3 is required for state persistence."; exit 1; }
+	if systemctl is-active --quiet linuwu_sense.service; then sudo systemctl stop linuwu_sense.service; fi
 	@sudo rmmod acer_wmi 2>/dev/null || true
 	@echo "blacklist acer_wmi" | sudo tee /etc/modprobe.d/blacklist-acer_wmi.conf > /dev/null
 	-sudo dkms remove -m $(MODNAME) -v $(PKGVER) --all
@@ -95,7 +103,7 @@ install:
 	-sudo rmmod $(MODNAME) 2>/dev/null
 	sudo modprobe $(MODNAME)
 	@sleep 2
-	@sudo cp linuwu_sense.service /etc/systemd/system/
+	@sudo make install-state
 	@sudo systemctl daemon-reload
 	@sudo systemctl enable linuwu_sense.service
 	@sudo systemctl start linuwu_sense.service

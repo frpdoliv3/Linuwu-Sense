@@ -30,7 +30,7 @@ Inspired by [acer-predator-turbo](https://github.com/JafarAkhondali/acer-predato
 
 ## 🚀 Installation
 
-**Requirements:** Linux headers matching your running kernel, and `dkms`. Tested on kernel versions 6.12, 6.13 ([previous code base](https://github.com/0x7375646F/Linuwu-Sense/tree/v6.13)), and 6.14 (zen).
+**Requirements:** Linux headers matching your running kernel, `dkms`, systemd and Python 3.8+. Tested on kernel versions 6.12, 6.13 ([previous code base](https://github.com/0x7375646F/Linuwu-Sense/tree/v6.13)), and 6.14 (zen).
 
 Identify your current kernel version:
 ```bash
@@ -68,6 +68,18 @@ To uninstall:
 ```bash
 sudo make uninstall
 ```
+
+### State persistence
+
+The kernel handles AC changes in memory. The oneshot `linuwu_sense.service` restores settings after module loading and saves them when stopped, including at shutdown. It uses Python's standard library. The helper validates each profile and replaces `power.json` and `keyboard.json` independently under `/var/lib/linuwu-sense/`. Invalid or missing firmware readings are never saved over a previous profile.
+
+On first restore, each missing JSON file falls back to the corresponding legacy file (`/etc/predator_state` or `/etc/four_zone_kb_state`). The legacy files remain untouched. The next successful save creates the new files. Check `journalctl -u linuwu_sense.service` for rejected settings or failed saves.
+
+For manual module reloads, stop the service before unloading and start it after reloading. A direct `rmmod` does not save settings. Uninstallation leaves saved profiles in place.
+
+On supported models the root-only `power_profiles` sysfs control contains two comma-separated triplets, battery first, then AC. Each triplet contains the CPU fan percentage, GPU fan percentage and firmware profile ID. The keyboard's read-only `active_mode` selects `four_zone_mode` or `per_zone_mode`.
+
+Run the hardware-independent tests from the project directory with `python3 -B -m unittest discover -s tests`.
 
 ## 🛠️ Usage
 

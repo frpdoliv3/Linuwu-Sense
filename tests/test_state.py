@@ -1,0 +1,137 @@
+"""Run with python3 -B -m unittest discover -s tests, without hardware or root."""
+
+from contextlib import redirect_stderr
+import io
+import json
+import os
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import linuwu_state as state
+
+
+class StateTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        paths = patch.multiple(state, DEVICE=root / "sys", STATE=root / "state", LEGACY=root / "etc")
+        paths.start()
+        self.addCleanup(paths.stop)
+        self.sense = state.DEVICE / "nitro_sense"
+        self.keyboard = state.DEVICE / "four_zoned_kb"
+        for directory in (self.sense, self.keyboard, state.STATE, state.LEGACY):
+            directory.mkdir(parents=True)
+        self.profiles = self.sense / state.POWER
+        self.profiles.write_text("0,0,6,40,70,4\n")
+        self.saved = state.STATE / "power.json"
+
+    def test_round_trip(self):
+        self.assertEqual(state.run(state.save), 0)
+        self.assertEqual(self.saved.stat().st_mode & 0o777, 0o600)
+        self.profiles.write_text("0,0,1,0,0,1")
+        self.assertEqual(state.run(state.restore), 0)
+        self.assertEqual(self.profiles.read_text(), "0,0,6,40,70,4")
+
+    def test_keyboard_round_trip(self):
+        for mode, value in [(state.EFFECT, "3,9,100,2,0,0,0"),
+                            (state.ZONES, "abcdef,004400,000000,ffffff,75")]:
+            with self.subTest(mode=mode):
+                (self.keyboard / "active_mode").write_text(mode)
+                control = self.keyboard / mode
+                control.write_text(value)
+                self.assertEqual(state.run(state.save), 0)
+                control.write_text("")
+                self.assertEqual(state.run(state.restore), 0)
+                self.assertEqual(control.read_text(), value)
+
+    def test_legacy(self):
+        legacy = state.LEGACY / "predator_state"
+        legacy.write_bytes(struct.pack("<6i", 1, 2, 1, 3, 4, 5))
+        kb = state.LEGACY / "four_zone_kb_state"
+        kb.write_bytes(struct.pack("<8B4Qi", 1, *([0] * 7), 1, 2, 3, 4, 99))
+        (self.keyboard / "active_mode").write_text(state.EFFECT)
+        (self.keyboard / state.ZONES).touch()
+        self.assertEqual(state.run(state.restore), 0)
+        self.assertEqual(self.profiles.read_text(), "1,2,1,3,4,5")
+        self.assertEqual((self.keyboard / state.ZONES).read_text(),
+                         "000001,000002,000003,000004,99")
+        kb.write_bytes(struct.pack("<8B4Qi", 0, 3, 2, 90, 1, 0, 0, 0, 0, 0, 0, 0, 0))
+        (self.keyboard / state.EFFECT).touch()
+        self.assertEqual(state.run(state.restore), 0)
+        self.assertEqual((self.keyboard / state.EFFECT).read_text(), "3,2,90,1,0,0,0")
+        self.assertEqual(state.run(state.save), 0)
+        legacy.write_bytes(b"bad")
+        self.assertEqual(state.run(state.restore), 0)  # JSON takes precedence
+
+    def test_invalid_legacy_and_json_never_reach_device(self):
+        before = self.profiles.read_bytes()
+        for data in (b"", bytes(23), bytes(25), struct.pack("<6i", 0, 0, 1, -1, 0, 1)):
+            (state.LEGACY / "predator_state").write_bytes(data)
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(state.run(state.restore), 1)
+            self.assertEqual(self.profiles.read_bytes(), before)
+        for data in ("{", "x" * 4097, "[]",
+                     json.dumps(dict(version=2, control=state.POWER, values=[0, 0, 1, 0, 0, 1])),
+                     json.dumps(dict(version=1, control="../target", values=[]))):
+            self.saved.write_text(data)
+            with self.assertRaises(ValueError):
+                state.restore(self.sense, self.saved, True)
+            self.assertEqual(self.profiles.read_bytes(), before)
+
+    def test_invalid_values(self):
+        for mode, values in [
+            (state.POWER, [0, 0, 5, 0, 0, 1]), (state.POWER, [0, 0, 6, 0, 0, 2]),
+            (state.POWER, [101, 0, 1, 0, 0, 1]), (state.POWER, [False, 0, 1, 0, 0, 1]),
+            (state.ZONES, [0, 0, 0, 0x1000000, 50]), (state.ZONES, [0, 0, 0, 0, -1]),
+            (state.EFFECT, [3, 0, 30, 0, 0, 0, 0]), (state.EFFECT, [8, 1, 5, 1, 2, 3, 4]),
+            (state.EFFECT, [1, 2, 3]), (state.EFFECT, [1, 2, 3, 0, 0, 0, 256]),
+        ]:
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                state.encode(mode, values)
+
+    def test_failed_save_preserves_previous_file(self):
+        self.saved.write_text("previous")
+        for operation in ("fsync", "replace"):
+            with patch.object(os, operation, side_effect=OSError("disk error")):
+                with self.assertRaises(OSError):
+                    state.save(self.sense, self.saved, True)
+            self.assertEqual(list(state.STATE.iterdir()), [self.saved])
+            self.assertEqual(self.saved.read_text(), "previous")
+        self.profiles.write_text("0,0,1,0")
+        with self.assertRaises(ValueError):
+            state.save(self.sense, self.saved, True)
+        self.assertEqual(self.saved.read_text(), "previous")
+
+    def test_bad_keyboard_does_not_prevent_power_save(self):
+        (self.keyboard / "active_mode").write_text("../power_profiles")
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(state.run(state.save), 1)
+        self.assertTrue(self.saved.exists())
+        self.assertFalse((state.STATE / "keyboard.json").exists())
+
+    def test_short_write_is_reported(self):
+        state.save(self.sense, self.saved, True)
+        with patch.object(Path, "open") as opener:
+            stream = opener.return_value.__enter__.return_value
+            stream.write.return_value = 1
+            with self.assertRaises(OSError):
+                state.restore(self.sense, self.saved, True)
+            stream.write.assert_called_once()
+
+    def test_reject_links_and_insecure_modes(self):
+        self.saved.symlink_to(self.profiles)
+        with self.assertRaises(OSError):
+            state.read_file(self.saved)
+        self.saved.unlink()
+        self.saved.touch()
+        self.saved.chmod(0o666)
+        with self.assertRaises(ValueError):
+            state.read_file(self.saved)
+
+
+if __name__ == "__main__":
+    unittest.main()

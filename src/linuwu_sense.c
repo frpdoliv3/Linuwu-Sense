@@ -33,7 +33,6 @@
  #include <linux/input/sparse-keymap.h>
  #include <acpi/video.h>
  #include <linux/hwmon.h>
- #include <linux/fs.h>
  #include <linux/units.h>
  #include <linux/unaligned.h>
  #include <linux/bitfield.h>
@@ -116,11 +115,6 @@
  #define WMID_GUID4		"7A4DDFE7-5B5D-40B4-8595-4408E0CC7F56"
  #define WMID_GUID5		"79772EC5-04B1-4bfd-843C-61E7F77B6CC9"
  
- /*
-  * Predator State
-  */
- #define STATE_FILE "/etc/predator_state" 
- #define KB_STATE_FILE "/etc/four_zone_kb_state"
  /*
   * Acer ACPI event GUIDs
   */
@@ -2865,9 +2859,7 @@ static struct quirk_entry quirk_acer_nitro = {
      return 0;
  }
  
- static int acer_predator_state_update(int value);
- 
- static acpi_status acer_predator_state_restore(int value);
+ static void acer_power_changed(bool on_ac);
  
  static acpi_status battery_health_set(u8 function, u8 function_status);
  
@@ -3329,21 +3321,9 @@ static void acer_wmi_notify(union acpi_object *obj, void *context)
              acer_thermal_profile_change();
          break;
      case WMID_AC_EVENT:
-         if(has_cap(ACER_CAP_PREDATOR_SENSE) || has_cap(ACER_CAP_NITRO_SENSE_V4)){
-             if(return_value.key_num == 0){
-                 /* store the current state when it is connected to AC*/
-                 acer_predator_state_update(1);
-                 /* restore to the state when it was disconnected from AC*/
-                 acer_predator_state_restore(0);
-             } else if (return_value.key_num == 1){
-                 /* store the current state when it is disconnected from AC*/
-                 acer_predator_state_update(0);
-                 /* restore to the state when it was connected to AC*/
-                 acer_predator_state_restore(1);
-             } else {
-                 pr_info("Unknown key number - %d\n", return_value.key_num);
-             }
-         }
+         if (has_cap(ACER_CAP_PREDATOR_SENSE | ACER_CAP_NITRO_SENSE_V4) &&
+             return_value.key_num <= 1)
+             acer_power_changed(return_value.key_num);
          break;
      case WMID_BATTERY_BOOST_EVENT:
          break;
@@ -3824,6 +3804,7 @@ static acpi_status __init
  /*
   * FAN CONTROLS
   */
+ static DEFINE_MUTEX(fan_lock);
  static int cpu_fan_speed = 0;
  static int gpu_fan_speed = 0;
  
@@ -3833,6 +3814,7 @@ static acpi_status __init
  static acpi_status acer_set_fan_speed(int t_cpu_fan_speed, int t_gpu_fan_speed){
      
      acpi_status status;
+     guard(mutex)(&fan_lock);
  
      if (t_cpu_fan_speed == 100 && t_gpu_fan_speed == 100) {
          pr_info("MAX FAN MODE!\n");
@@ -3918,7 +3900,8 @@ static acpi_status __init
  static ssize_t predator_fan_speed_show(struct device *dev,
                                             struct device_attribute *attr,
                                             char *buf) {
-   return sprintf(buf, "%d,%d\n", cpu_fan_speed, gpu_fan_speed);                           
+     guard(mutex)(&fan_lock);
+     return sysfs_emit(buf, "%d,%d\n", cpu_fan_speed, gpu_fan_speed);
  }
  
  
@@ -3959,28 +3942,48 @@ static acpi_status __init
  
      return count;
  }
- /*
-  * persistent predator states.
-  */
+ /* Preserve both profiles across AC events. Userspace persists the pair.
+  * Each triplet is CPU fan %, GPU fan %, firmware thermal profile ID. */
  struct acer_predator_state {
      int cpu_fan_speed;
      int gpu_fan_speed;
      int thermal_profile;
  };
- 
+
  struct power_states {
      struct acer_predator_state battery_state;
      struct acer_predator_state ac_state;
- } __attribute__((packed));
- 
+ };
+
+ static DEFINE_MUTEX(power_state_lock);
  static struct power_states current_states = {
      .battery_state = {0, 0, ACER_PREDATOR_V4_THERMAL_PROFILE_ECO},
      .ac_state = {0, 0, ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED}
  };
- 
- static int acer_predator_state_update(int value){
-     u8 current_tp;
-     int tp, err;
+
+ static bool valid_power_state(const struct acer_predator_state *state, bool on_ac)
+ {
+     if (state->cpu_fan_speed < 0 || state->cpu_fan_speed > 100 ||
+         state->gpu_fan_speed < 0 || state->gpu_fan_speed > 100)
+         return false;
+
+     switch (state->thermal_profile) {
+     case ACER_PREDATOR_V4_THERMAL_PROFILE_ECO:
+     case ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED:
+         return true;
+     case ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET:
+     case ACER_PREDATOR_V4_THERMAL_PROFILE_PERFORMANCE:
+     case ACER_PREDATOR_V4_THERMAL_PROFILE_TURBO:
+         return on_ac;
+     default:
+         return false;
+     }
+ }
+
+ static int capture_power_state(bool on_ac)
+ {
+     struct acer_predator_state state;
+     int err;
 
      if (quirks->ec_mmio_profile) {
          enum platform_profile_option profile;
@@ -3988,164 +3991,115 @@ static acpi_status __init
          err = anv15_ec_profile_get(&profile);
          if (err)
              return err;
-
-         tp = anv15_ec_profile_to_predator_tp(profile);
-         if (tp < 0)
-             return tp;
-
-         goto store;
-     }
-
-     err = WMID_gaming_get_misc_setting(
-        ACER_WMID_MISC_SETTING_PLATFORM_PROFILE, 
-        &current_tp);
-     if (err)
-         return err;
-     switch (current_tp) {
-         case ACER_PREDATOR_V4_THERMAL_PROFILE_TURBO:
-             tp = ACER_PREDATOR_V4_THERMAL_PROFILE_TURBO;
-             break;
-         case ACER_PREDATOR_V4_THERMAL_PROFILE_PERFORMANCE:
-             tp = ACER_PREDATOR_V4_THERMAL_PROFILE_PERFORMANCE;
-             break;
-         case ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED:
-             tp = ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED;
-             break;
-         case ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET:
-             tp = ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET;
-             break;
-         case ACER_PREDATOR_V4_THERMAL_PROFILE_ECO:
-             tp = ACER_PREDATOR_V4_THERMAL_PROFILE_ECO;
-             break;
-         default:
-             return -1;
-     }
-     store:
-     /* When AC is connected */
-     if(value == 1){
-         current_states.ac_state.thermal_profile = tp;
-         current_states.ac_state.cpu_fan_speed = cpu_fan_speed;
-         current_states.ac_state.gpu_fan_speed = gpu_fan_speed;
-     /* When AC isn't connected */
-     } else if(value == 0){
-         current_states.battery_state.thermal_profile = tp;
-         current_states.battery_state.cpu_fan_speed = cpu_fan_speed;
-         current_states.battery_state.gpu_fan_speed = gpu_fan_speed;
+         state.thermal_profile = anv15_ec_profile_to_predator_tp(profile);
      } else {
-         pr_err("invalid value received: %d\n", value);
-         return -1;
+         u8 tp;
+
+         err = WMID_gaming_get_misc_setting(ACER_WMID_MISC_SETTING_PLATFORM_PROFILE, &tp);
+         if (err)
+             return err;
+         state.thermal_profile = tp;
      }
+     guard(mutex)(&fan_lock);
+     state.cpu_fan_speed = cpu_fan_speed;
+     state.gpu_fan_speed = gpu_fan_speed;
+     if (!valid_power_state(&state, on_ac))
+         return -EINVAL;
+
+     if (on_ac)
+         current_states.ac_state = state;
+     else
+         current_states.battery_state = state;
      return 0;
  }
- 
- static acpi_status acer_predator_state_restore(int value){
+
+ static int apply_power_state(const struct power_states *states, bool on_ac)
+ {
+     const struct acer_predator_state *state = on_ac ? &states->ac_state :
+                                                      &states->battery_state;
      int err;
 
-     if (quirks->ec_mmio_profile) {
-         int tp = value == 0 ? current_states.battery_state.thermal_profile
-                             : current_states.ac_state.thermal_profile;
-         int profile = anv15_ec_profile_from_predator_tp(tp);
+     if (!valid_power_state(state, on_ac))
+         return -EINVAL;
 
-         if (profile < 0)
-             return profile;
-
-         err = anv15_ec_profile_set(profile);
-     } else {
+     if (quirks->ec_mmio_profile)
+         err = anv15_ec_profile_set(anv15_ec_profile_from_predator_tp(state->thermal_profile));
+     else
          err = WMID_gaming_set_misc_setting(ACER_WMID_MISC_SETTING_PLATFORM_PROFILE,
-                                        value == 0 ? current_states.battery_state.thermal_profile : current_states.ac_state.thermal_profile);
-     }
+                                            state->thermal_profile);
      if (err)
          return err;
- 
-     acpi_status status = acer_set_fan_speed(value == 0 ? current_states.battery_state.cpu_fan_speed : current_states.ac_state.cpu_fan_speed, 
-                                 value == 0 ? current_states.battery_state.gpu_fan_speed : current_states.ac_state.gpu_fan_speed);
-     if(ACPI_FAILURE(status)){
-         return AE_ERROR;
-     } 
- 
-     return AE_OK;
+     if (ACPI_FAILURE(acer_set_fan_speed(state->cpu_fan_speed, state->gpu_fan_speed)))
+         return -EIO;
+     return 0;
  }
- 
- static int acer_predator_state_load(void)
+
+ static void acer_power_changed(bool on_ac)
  {
-     int on_AC;
-     struct file *file;
-     ssize_t len;
-     acpi_status status;
- 
-     file = filp_open(STATE_FILE, O_RDONLY, 0);
-     if (!IS_ERR(file)) {
- 
-         len = kernel_read(file, (char *)&current_states, sizeof(current_states), &file->f_pos);
-         filp_close(file, NULL);
- 
-         if (len != sizeof(current_states)) {
-             pr_err("Incomplete state read, using defaults\n");
-         } else {
-             pr_info("Thermal states loaded\n");
-         }
-     } else {
-         pr_info("State file not found, loading defaults\n");
-     }
- 
-     /* Always proceed to restore state based on power source */
-     on_AC = acer_is_on_ac_power();
-     if (on_AC < 0) {
-         pr_err("Failed to query power source state\n");
-         return -1;
-     }
- 
-     /* Restore state based on power source (0 for battery, 1 for AC) */
-     status = acer_predator_state_restore(on_AC == 0 ? 0 : 1);
-     if (ACPI_FAILURE(status)) {
-         pr_err("Failed to restore thermal state\n");
-         return -1;
-     }
- 
-     pr_info("Thermal states restored successfully\n");
-     return 0;
+     int err;
+
+     mutex_lock(&power_state_lock);
+     err = capture_power_state(!on_ac);
+     if (err)
+         pr_warn("Could not capture previous power profile: %d\n", err);
+     err = apply_power_state(&current_states, on_ac);
+     mutex_unlock(&power_state_lock);
+     if (err)
+         pr_warn("Could not restore power profile: %d\n", err);
  }
- 
- 
- static int acer_predator_state_save(void){
-     int on_AC;
-     acpi_status status;
-     struct file *file;
-     ssize_t len;
- 
-     on_AC = acer_is_on_ac_power();
-     if (on_AC < 0)
-         return -1;
- 
-     /* update to the latest state based on power source */
-     status = acer_predator_state_update(on_AC == 0 ? 0 : 1);
-     if (ACPI_FAILURE(status)){
-         return -1;
-     }
- 
-     file = filp_open(STATE_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-     if(!file) {
-         pr_info("state_access - Error opening file\n");
-         return -1;
-     }
- 
-     len = kernel_write(file, (char *)&current_states, sizeof(current_states), &file->f_pos);
-     if(len < 0) {
-         pr_info("state_access - Error writing to file: %ld\n", len);
-         filp_close(file, NULL);
-     }
- 
-     filp_close(file, NULL);
- 
-     if (len != sizeof(current_states)) {
-         pr_err("Failed to write complete state to file\n");
-         return -1;
-     }
- 
-     pr_info("Thermal states saved successfully\n");
-     return 0;
+
+ static ssize_t power_profiles_show(struct device *dev, struct device_attribute *attr,
+                                    char *buf)
+ {
+     const struct acer_predator_state *bat = &current_states.battery_state;
+     const struct acer_predator_state *ac = &current_states.ac_state;
+     int on_ac, ret;
+
+     mutex_lock(&power_state_lock);
+     on_ac = acer_is_on_ac_power();
+     ret = on_ac < 0 ? on_ac : capture_power_state(on_ac);
+     if (!ret)
+         ret = sysfs_emit(buf, "%d,%d,%d,%d,%d,%d\n",
+                          bat->cpu_fan_speed, bat->gpu_fan_speed, bat->thermal_profile,
+                          ac->cpu_fan_speed, ac->gpu_fan_speed, ac->thermal_profile);
+     mutex_unlock(&power_state_lock);
+     return ret;
  }
- 
+
+ static ssize_t power_profiles_store(struct device *dev, struct device_attribute *attr,
+                                     const char *buf, size_t count)
+ {
+     struct power_states next;
+     int values[6], on_ac, err;
+     char input[32], *cursor = input, *field;
+
+     if (!count || count >= sizeof(input) || memchr(buf, '\0', count))
+         return -EINVAL;
+     memcpy(input, buf, count);
+     input[count] = '\0';
+     for (int i = 0; i < ARRAY_SIZE(values); i++) {
+         field = strsep(&cursor, ",");
+         if (!field || kstrtoint(field, 10, &values[i]))
+             return -EINVAL;
+     }
+     next.battery_state = (struct acer_predator_state){values[0], values[1], values[2]};
+     next.ac_state = (struct acer_predator_state){values[3], values[4], values[5]};
+     if (cursor || !valid_power_state(&next.battery_state, false) ||
+         !valid_power_state(&next.ac_state, true))
+         return -EINVAL;
+
+     mutex_lock(&power_state_lock);
+     on_ac = acer_is_on_ac_power();
+     err = on_ac < 0 ? on_ac : apply_power_state(&next, on_ac);
+     if (!err)
+         current_states = next;
+     mutex_unlock(&power_state_lock);
+     if (err)
+         return err;
+     return count;
+ }
+ static DEVICE_ATTR_ADMIN_RW(power_profiles);
+
  /*
   *LCD OVERRIDE CONTROLS
   */
@@ -4271,6 +4225,7 @@ static acpi_status __init
  static struct device_attribute fan_speed = __ATTR(fan_speed, 0644, predator_fan_speed_show, predator_fan_speed_store);
  static struct device_attribute lcd_override = __ATTR(lcd_override, 0644, predator_lcd_override_show, predator_lcd_override_store);
  static struct attribute *predator_sense_attrs[] = {
+     &dev_attr_power_profiles.attr,
      &lcd_override.attr,
      &fan_speed.attr,
      &battery_limiter.attr,
@@ -4359,7 +4314,8 @@ static acpi_status __init
  #define ACER_HID_MODE_NEON      0x05
  #define ACER_HID_MODE_WAVE      0x07
 
- static struct hid_device *acer_hid_rgb_dev = NULL;
+ static DEFINE_MUTEX(kb_lock);
+ static struct hid_device *acer_hid_rgb_dev;
 
  /* sysfs/WMI mode -> HID mode; negative means the protocol has no such mode */
  static int acer_hid_map_mode(int wmi_mode)
@@ -4424,6 +4380,7 @@ static acpi_status __init
          hid_hw_stop(hdev);
          return ret;
      }
+     guard(mutex)(&kb_lock);
      acer_hid_rgb_dev = hdev;
      pr_info("Acer HID RGB keyboard controller found\n");
      return 0;
@@ -4431,8 +4388,10 @@ static acpi_status __init
 
  static void acer_hid_rgb_remove(struct hid_device *hdev)
  {
+     mutex_lock(&kb_lock);
      if (acer_hid_rgb_dev == hdev)
          acer_hid_rgb_dev = NULL;
+     mutex_unlock(&kb_lock);
      hid_hw_close(hdev);
      hid_hw_stop(hdev);
  }
@@ -4606,26 +4565,26 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out){
      u8 blue;
  } __packed;
  
- struct kb_state {
-     u8 per_zone;
-     u8 mode;
-     u8 speed;
-     u8 brightness;
-     u8 direction;
-     u8 red;
-     u8 green;
-     u8 blue;
-     struct per_zone_color zones;
- } __packed;
- 
- static struct kb_state current_kb_state;
+ static bool per_zone_active;
+ static struct per_zone_color cached_zones;
+ static struct get_four_zoned_kb_output cached_effect;
+ static bool effect_valid;
  
  
  /* four zone mode */
  static ssize_t four_zoned_rgb_kb_show(struct device *dev, struct device_attribute *attr,char *buf){
      acpi_status status;
      struct get_four_zoned_kb_output output;
-     status = get_kb_status(&output);
+
+     guard(mutex)(&kb_lock);
+     if (quirks->nitro_hid_kb) {
+         if (!effect_valid)
+             return -ENODATA;
+         output = cached_effect;
+         status = AE_OK;
+     } else {
+         status = get_kb_status(&output);
+     }
      if(ACPI_FAILURE(status)){
          pr_err("Error getting kb status: %s\n",acpi_format_exception(status));
          return -ENODEV;
@@ -4729,14 +4688,18 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out){
              return -EINVAL;
      }
  
+     guard(mutex)(&kb_lock);
      status = set_kb_status(mode,speed,brightness,direction,red,green,blue);
      if (ACPI_FAILURE(status)) {
          pr_err("Error setting RGB KB status.\n");
          return -ENODEV;
      }
  
-     /* Set per_zone to 0 */
-     current_kb_state.per_zone = 0;
+     cached_effect = (struct get_four_zoned_kb_output){
+         .gmOutput = {mode, speed, brightness, 0, direction, red, green, blue}
+     };
+     effect_valid = true;
+     per_zone_active = false;
  
      return count;
  }
@@ -4792,13 +4755,6 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out){
                  return AE_ERROR;
              }
          }
-         current_kb_state.per_zone = 1;
-         /*
-          * State is read back over WMI, which knows nothing about the HID backlight
-          * on this model and returns junk. Remember what was set so that show()
-          * can report the truth.
-          */
-         current_kb_state.zones = *input;
          return AE_OK;
      }
 
@@ -4856,7 +4812,6 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out){
              return status;
          }
 
-         current_kb_state.per_zone = 1;
          return AE_OK;
      }
 
@@ -4867,16 +4822,14 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out){
      }
 
      for (int i = 0; i < 4; i++) {
-         *zones[i] = (cpu_to_be64(*zones[i]) >> 32) | zone_ids[i];
-         status = WMI_gaming_execute_u64(ACER_WMID_SET_GAMING_RGB_KB_METHODID, *zones[i], NULL);
+         u64 payload = (cpu_to_be64(*zones[i]) >> 32) | zone_ids[i];
+
+         status = WMI_gaming_execute_u64(ACER_WMID_SET_GAMING_RGB_KB_METHODID, payload, NULL);
          if (ACPI_FAILURE(status)) {
              pr_err("Error setting KB color (zone %d): %s\n", i + 1, acpi_format_exception(status));
              return status;
          }
      }
-     /* set per_zone to 1*/
-
-     current_kb_state.per_zone = 1;
 
      return status;
  }
@@ -4884,9 +4837,10 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out){
      struct per_zone_color output;
      acpi_status status;
 
-     /* WMI does not reflect reality on HID models, so report the cached value */
-     if (quirks && quirks->nitro_hid_kb && acer_hid_rgb_dev) {
-         output = current_kb_state.zones;
+     guard(mutex)(&kb_lock);
+     /* WMI does not report HID colors or the unscaled AN515-58 zone values. */
+     if (quirks->nitro_hid_kb || (quirks->an515_58_rgb_fix && per_zone_active)) {
+         output = cached_zones;
          return sprintf(buf,"%06llx,%06llx,%06llx,%06llx,%d\n",
                         output.zone1, output.zone2, output.zone3, output.zone4,
                         output.brightness);
@@ -4936,126 +4890,29 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out){
      }
  
      /* set per zone colors */
+     guard(mutex)(&kb_lock);
      status = set_per_zone_color(&colors);
      if(ACPI_FAILURE(status)){
          pr_err("Error setting RGB KB status.\n");
          return -ENODEV;
      }
+     cached_zones = colors;
+     per_zone_active = true;
      return count;
  }
- 
- /* BackLight State */
- 
- static int four_zone_kb_state_update(void) {
-     acpi_status status;
-     struct get_four_zoned_kb_output out;
- 
-     // Get keyboard status
-     status = get_kb_status(&out);
-     if (ACPI_FAILURE(status)) {
-         pr_err("get kb status failed!");
-         return -1;
-     }
- 
-     current_kb_state.mode = out.gmOutput[0];
-     current_kb_state.speed = out.gmOutput[1];
-     current_kb_state.brightness = out.gmOutput[2];
-     current_kb_state.direction = out.gmOutput[4]; 
-     current_kb_state.red = out.gmOutput[5];
-     current_kb_state.green = out.gmOutput[6];
-     current_kb_state.blue = out.gmOutput[7];
- 
-     /*
-      * On HID models WMI does not reflect the backlight state and returns
-      * junk, clobbering the cache kept by set_per_zone_color(). The zones
-      * there are already accurate: restored from the state file or set
-      * through sysfs.
-      */
-     if (!(quirks && quirks->nitro_hid_kb)) {
-         status = get_per_zone_color(&current_kb_state.zones);
-         if (ACPI_FAILURE(status)) {
-             pr_err("get_per_zone_color failed!");
-             return -1;
-         }
-     }
-     return 0;
- }
- 
- static int four_zone_kb_state_save(void){
-     struct file *file;
-     ssize_t len;
-     
-     four_zone_kb_state_update();
- 
-     file = filp_open(KB_STATE_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-     if(!file) {
-         pr_err("kb_state_access - Error opening file\n");
-         return -1;
-     }
- 
-     len = kernel_write(file, (char *)&current_kb_state, sizeof(current_kb_state), &file->f_pos);
-     if(len < 0) {
-         pr_err("kb_state_access - Error writing to file: %ld\n", len);
-         filp_close(file, NULL);
-     }
-     
-     filp_close(file, NULL);
- 
-     if (len != sizeof(current_kb_state)) {
-         pr_err("Failed to write complete state to file\n");
-         return -1;
-     }
- 
-     pr_info("kb states saved successfully\n");
-     return 0;
- }
- 
- 
- static int four_zone_kb_state_load(void)
+
+ static ssize_t active_mode_show(struct device *dev, struct device_attribute *attr, char *buf)
  {
-     struct file *file;
-     ssize_t len;
-     acpi_status status;
- 
-     file = filp_open(KB_STATE_FILE, O_RDONLY, 0);
-     if (!IS_ERR(file)) {
- 
-         len = kernel_read(file, (char *)&current_kb_state, sizeof(current_kb_state), &file->f_pos);
-         filp_close(file, NULL);
- 
-         if (len != sizeof(current_kb_state)) {
-             pr_err("Incomplete state read\n");
-             return -1;
-         } else {
-             pr_info("KB states loaded\n");
-         }
-     } else {
-         pr_info("KB state file not found!\n");
-         return -1;
-     }
- 
-     if(current_kb_state.per_zone){
-         status = set_per_zone_color(&current_kb_state.zones);
-         if(ACPI_FAILURE(status)){
-             pr_err("Error setting RGB KB status.\n");
-             return -1;
-         }
-     } else {
-         status = set_kb_status(current_kb_state.mode,current_kb_state.speed,current_kb_state.brightness,current_kb_state.direction,current_kb_state.red,current_kb_state.green,current_kb_state.blue);
-         if(ACPI_FAILURE(status)){
-             pr_err("Error setting KB status.\n");
-             return -1;
-         }
-     }
- 
-     pr_info("KB states restored successfully\n");
-     return 0;
+     guard(mutex)(&kb_lock);
+     return sysfs_emit(buf, "%s\n", per_zone_active ? "per_zone_mode" : "four_zone_mode");
  }
- 
+ static DEVICE_ATTR_RO(active_mode);
+
  /* Four Zoned Keyboard Attributes */
  static struct device_attribute four_zoned_rgb_mode = __ATTR(four_zone_mode, 0644, four_zoned_rgb_kb_show, four_zoned_rgb_kb_store);
  static struct device_attribute per_zoned_rgb_mode = __ATTR(per_zone_mode, 0644, per_zoned_rgb_kb_show, per_zoned_rgb_kb_store);
  static struct attribute *four_zoned_kb_attrs[] = {
+     &dev_attr_active_mode.attr,
      &four_zoned_rgb_mode.attr,
      &per_zoned_rgb_mode.attr,
      NULL
@@ -5090,59 +4947,56 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out){
          goto error_rfkill;
 
      if (has_cap(ACER_CAP_TURBO_LED)) {
-         err = sysfs_create_group(&device->dev.kobj, &turbo_sense_attr_group);
+         err = devm_device_add_group(&device->dev, &turbo_sense_attr_group);
          if (err)
-             goto error_turbo_sense;
+             goto error_groups;
      }
 
      if (has_cap(ACER_CAP_PLATFORM_PROFILE)) {
          err = acer_platform_profile_setup(device);
          if (err)
-             goto error_platform_profile;
+             goto error_groups;
      }
  
      if (has_cap(ACER_CAP_PREDATOR_SENSE)) {
          /* Use legacy attribute group for older Predator models like PH315-52 */
          if (quirks->predator_legacy) {
-             err = sysfs_create_group(&device->dev.kobj, &predator_legacy_attr_group);
+             err = devm_device_add_group(&device->dev, &predator_legacy_attr_group);
          } else {
-             err = sysfs_create_group(&device->dev.kobj, &preadtor_sense_attr_group);
+             err = devm_device_add_group(&device->dev, &preadtor_sense_attr_group);
          }
          if (err)
-             goto error_predator_sense;
-         acer_predator_state_load();
+             goto error_groups;
      }
      if (has_cap(ACER_CAP_NITRO_SENSE_V4)) {
-         err = sysfs_create_group(&device->dev.kobj, &nitro_sense_v4_attr_group);
+         err = devm_device_add_group(&device->dev, &nitro_sense_v4_attr_group);
          if (err)
-             goto error_predator_sense;
-         acer_predator_state_load();
+             goto error_groups;
      }
      if (has_cap(ACER_CAP_NITRO_SENSE)){
-         err = sysfs_create_group(&device->dev.kobj, &nitro_sense_attr_group);
+         err = devm_device_add_group(&device->dev, &nitro_sense_attr_group);
          if (err)
-             goto error_nitro_sense;
+             goto error_groups;
      }
  
      if(quirks->four_zone_kb){
-         err = sysfs_create_group(&device->dev.kobj, &four_zoned_kb_attr_group);
+         err = devm_device_add_group(&device->dev, &four_zoned_kb_attr_group);
          if (err)
-             goto error_four_zone;
+             goto error_groups;
          if (quirks->kb_zone_arm)
              gaming_kb_arm_zones();
-         four_zone_kb_state_load();
      }
  
      if (has_cap(ACER_CAP_FAN_SPEED_READ)) {
          err = acer_wmi_hwmon_init();
          if (err)
-             goto error_hwmon;
+             goto error_groups;
      }
  
      return 0;
  
- error_hwmon:
- error_platform_profile:
+ error_groups:
+     platform_profile_support = false;
      acer_rfkill_exit();
  error_rfkill:
      if (has_cap(ACER_CAP_BRIGHTNESS))
@@ -5150,14 +5004,6 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out){
  error_brightness:
      if (has_cap(ACER_CAP_MAILLED))
          acer_led_exit();
- error_four_zone:
-     return err;
- error_nitro_sense:
-     return err;
- error_predator_sense:
-     return err;
- error_turbo_sense:
-     return err;
  error_mailled:
      return err;
  }
@@ -5165,34 +5011,11 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out){
  
  static void acer_platform_remove(struct platform_device *device)
  {
+     platform_profile_support = false;
      if (has_cap(ACER_CAP_MAILLED))
          acer_led_exit();
      if (has_cap(ACER_CAP_BRIGHTNESS))
          acer_backlight_exit();
-     if (has_cap(ACER_CAP_TURBO_LED))
-         sysfs_remove_group(&device->dev.kobj, &turbo_sense_attr_group);
-     if (has_cap(ACER_CAP_PREDATOR_SENSE)) {
-         /* Remove the appropriate attribute group */
-         if (quirks->predator_legacy) {
-             sysfs_remove_group(&device->dev.kobj, &predator_legacy_attr_group);
-         } else {
-             sysfs_remove_group(&device->dev.kobj, &preadtor_sense_attr_group);
-         }
-         acer_predator_state_save();
-     }
-     if (has_cap(ACER_CAP_NITRO_SENSE)) {
-        sysfs_remove_group(&device->dev.kobj, &nitro_sense_v4_attr_group);
-        acer_predator_state_save();
-     }
-     if (has_cap(ACER_CAP_NITRO_SENSE_V4)) {
-         sysfs_remove_group(&device->dev.kobj, &nitro_sense_v4_attr_group);
-         acer_predator_state_save();
-     }
-     if(quirks->four_zone_kb){
-         sysfs_remove_group(&device->dev.kobj, &four_zoned_kb_attr_group);
-         four_zone_kb_state_save();
-     }
- 
      acer_rfkill_exit();
  }
  

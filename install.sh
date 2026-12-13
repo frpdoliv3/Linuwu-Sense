@@ -50,6 +50,10 @@ check_dependencies() {
     
     local missing_deps=()
     
+    if [[ ! -x /usr/bin/python3 ]]; then
+        missing_deps+=("python3")
+    fi
+
     # Check for DKMS
     if ! command -v dkms &> /dev/null; then
         missing_deps+=("dkms")
@@ -114,6 +118,10 @@ backup_existing() {
 unload_conflicting_modules() {
     print_status "Unloading conflicting modules..."
     
+    if systemctl is-active --quiet "$SERVICE_NAME"; then
+        systemctl stop "$SERVICE_NAME"
+    fi
+
     # Unload acer_wmi if loaded
     if lsmod | grep -q "acer_wmi"; then
         print_status "Unloading acer_wmi module..."
@@ -166,8 +174,7 @@ EOF
 setup_systemd_service() {
     print_status "Setting up systemd service..."
     
-    # Copy service file
-    cp "$SERVICE_NAME" /etc/systemd/system/
+    make install-state
     
     # Reload systemd and enable service
     systemctl daemon-reload
@@ -328,9 +335,9 @@ main() {
     unload_conflicting_modules
     install_dkms_module
     configure_module_loading
+    load_module
     setup_systemd_service
     setup_permissions
-    load_module
     verify_installation
     display_post_install_info
 }
