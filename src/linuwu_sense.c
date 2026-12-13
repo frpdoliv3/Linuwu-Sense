@@ -1725,21 +1725,11 @@ static struct quirk_entry quirk_acer_nitro = {
      return wmid3_get_device_status(value, device);
  }
  
- /* Both WMID3 setters return just the four-byte status record. */
- static acpi_status wmid3_write(void *params, size_t size)
+ /* Validate the four-byte reply here and let each setter handle refusals. */
+ static acpi_status wmid3_write(void *params, size_t size,
+                                struct func_return_value *reply)
  {
-     struct func_return_value reply;
-     acpi_status status;
-
-     status = acer_wmi_buffer(WMID_GUID3, 0x1, params, size, &reply, sizeof(reply));
-     if (ACPI_FAILURE(status))
-         return status;
-     if (reply.error_code || reply.ec_return_value) {
-         pr_warn("WMID3 command failed: %#x, EC %#x\n",
-                 reply.error_code, reply.ec_return_value);
-         return AE_ERROR;
-     }
-     return AE_OK;
+     return acer_wmi_buffer(WMID_GUID3, 0x1, params, size, reply, sizeof(*reply));
  }
 
  static acpi_status wmid3_set_device_status(u32 value, u16 device)
@@ -1748,13 +1738,22 @@ static struct quirk_entry quirk_acer_nitro = {
          .function_num = 0x2,
          .hotkey_number = commun_fn_key_number,
      };
+     struct func_return_value reply;
      u16 devices;
      acpi_status status = wmid3_read_devices(commun_func_bitmap, &devices);
 
      if (ACPI_FAILURE(status))
          return status;
      params.devices = value ? (devices | device) : (devices & ~device);
-     return wmid3_write(&params, sizeof(params));
+     status = wmid3_write(&params, sizeof(params), &reply);
+     if (ACPI_FAILURE(status))
+         return status;
+     if (reply.error_code || reply.ec_return_value) {
+         pr_warn("WMID3 radio write failed: %#x, EC %#x\n",
+                 reply.error_code, reply.ec_return_value);
+         return AE_ERROR;
+     }
+     return AE_OK;
  }
 
  static acpi_status wmid_v2_set_u32(u32 value, u32 cap)
@@ -3177,8 +3176,14 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
          .app_status = app_status,
          .app_mask = app_mask,
      };
+     struct func_return_value reply;
+     acpi_status status = wmid3_write(&params, sizeof(params), &reply);
 
-     return wmid3_write(&params, sizeof(params));
+     /* A refused optional mode must not disable unrelated controls. */
+     if (ACPI_SUCCESS(status) && (reply.error_code || reply.ec_return_value))
+         pr_warn("WMID3 refused mode %#x (mask %#x): %#x, EC %#x\n",
+                 app_status, app_mask, reply.error_code, reply.ec_return_value);
+     return status;
  }
 
  static int __init acer_wmi_accel_setup(void)
