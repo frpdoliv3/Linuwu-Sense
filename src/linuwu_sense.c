@@ -3400,6 +3400,13 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
  /*
   * USB Charging
   */
+ static int acer_parse_byte(const char *buf, size_t count, u8 max, u8 *value)
+ {
+     if (!count || memchr(buf, '\0', count) || kstrtou8(buf, 10, value) || *value > max)
+         return -EINVAL;
+     return 0;
+ }
+
  static ssize_t predator_usb_charging_show(struct device *dev, struct device_attribute *attr,char *buf){
      acpi_status status;
      u64 result;
@@ -3415,9 +3422,9 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
  static ssize_t predator_usb_charging_store(struct device *dev, struct device_attribute *attr,const char *buf, size_t count){
      int err;
      u8 val;
-       if (sscanf(buf, "%hhd", &val) != 1)
+     if (acer_parse_byte(buf, count, 30, &val))
          return -EINVAL;
-       if ((val != 0) && (val != 10) && (val != 20) && (val != 30))
+     if (val % 10)
          return -EINVAL;
      err = acer_write_switch(WMID_GUID3, ACER_WMID_SET_FUNCTION,
                              val == 10 ? 659204 : val == 20 ? 1314564 : val == 30 ? 1969924 : 663300);
@@ -3537,10 +3544,7 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
                                              struct device_attribute *attr,
                                              const char *buf, size_t count) {
      u8 val;
-       if (sscanf(buf, "%hhd", &val) != 1)
-         return -EINVAL;
- 
-       if ((val != 0) && (val != 1))
+     if (acer_parse_byte(buf, count, 1, &val))
          return -EINVAL;
        
      acpi_status status = battery_health_set(HEALTH_MODE, val);
@@ -3573,10 +3577,7 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
                                              struct device_attribute *attr,
                                              const char *buf, size_t count) {
      u8 val;
-       if (sscanf(buf, "%hhd", &val) != 1)
-         return -EINVAL;
-       
-     if ((val != 0) && (val != 1))
+     if (acer_parse_byte(buf, count, 1, &val))
          return -EINVAL;
        
      if (battery_health_set(CALIBRATION_MODE,val) != AE_OK)
@@ -3592,6 +3593,32 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
  static int cpu_fan_speed = 0;
  static int gpu_fan_speed = 0;
  
+ /* One complete sysfs write, with at most one final newline. */
+ static int acer_copy_record(char *dst, size_t size, const char *buf, size_t count)
+ {
+     if (!count || count >= size || memchr(buf, '\0', count))
+         return -EINVAL;
+     if (buf[count - 1] == '\n')
+         count--;
+     if (!count || memchr(buf, '\n', count))
+         return -EINVAL;
+     memcpy(dst, buf, count);
+     dst[count] = '\0';
+     return 0;
+ }
+
+ static int acer_parse_fields(char *input, int *values, const u8 *limits, size_t fields)
+ {
+     for (size_t i = 0; i < fields; i++) {
+         char *token = strsep(&input, ",");
+
+         if (!token || kstrtoint(token, 10, &values[i]) ||
+             values[i] < 0 || values[i] > limits[i])
+             return -EINVAL;
+     }
+     return input ? -EINVAL : 0;
+ }
+
  static u64 fan_val_calc(int percentage, int fan_index) {
      return (((percentage * 25600) / 100) & 0xFF00) + fan_index;
  }
@@ -3609,6 +3636,10 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
      
      acpi_status status;
  
+     if (t_cpu_fan_speed < 0 || t_cpu_fan_speed > 100 ||
+         t_gpu_fan_speed < 0 || t_gpu_fan_speed > 100)
+         return AE_BAD_PARAMETER;
+
      if (t_cpu_fan_speed == 100 && t_gpu_fan_speed == 100) {
          status = acer_fan_command(ACER_WMID_SET_GAMING_FAN_BEHAVIOR_METHODID, 0x820009);
      } else if (!t_cpu_fan_speed && !t_gpu_fan_speed) {
@@ -3654,33 +3685,18 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
                                              struct device_attribute *attr,
                                              const char *buf, size_t count) {
      int t_cpu_fan_speed, t_gpu_fan_speed;
-     
+     static const u8 limits[] = { 100, 100 };
+     int values[ARRAY_SIZE(limits)];
      char input[9];
-     char *token;
-     char* input_ptr = input;
-     size_t len = min(count, sizeof(input) - 1);
-     strscpy(input, buf, sizeof(input));
- 
-     if(input[len-1] == '\n'){
-         input[len-1] = '\0';
-     } else {
-         input[len] = '\0';
-     }
- 
- 
-     token = strsep(&input_ptr, ",");
-     if (!token || kstrtoint(token, 10, &t_cpu_fan_speed) || t_cpu_fan_speed < 0 || t_cpu_fan_speed > 100) {
-         pr_err("Invalid CPU speed value.\n");
+     acpi_status status;
+
+     if (acer_copy_record(input, sizeof(input), buf, count) ||
+         acer_parse_fields(input, values, limits, ARRAY_SIZE(limits)))
          return -EINVAL;
-     }
- 
-     token = strsep(&input_ptr, ",");
-     if (!token || kstrtoint(token, 10, &t_gpu_fan_speed) || t_gpu_fan_speed < 0 || t_gpu_fan_speed > 100) {
-         pr_err("Invalid GPU speed value.\n");
-         return -EINVAL;
-     }
- 
-     acpi_status status = acer_set_fan_speed(t_cpu_fan_speed, t_gpu_fan_speed);
+
+     t_cpu_fan_speed = values[0];
+     t_gpu_fan_speed = values[1];
+     status = acer_set_fan_speed(t_cpu_fan_speed, t_gpu_fan_speed);
      if(ACPI_FAILURE(status)){
          return -ENODEV;
      } 
@@ -3892,9 +3908,7 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
  static ssize_t predator_lcd_override_store(struct device *dev, struct device_attribute *attr,const char *buf, size_t count){
      int err;
      u8 val;
-       if (sscanf(buf, "%hhd", &val) != 1)
-         return -EINVAL;
-       if ((val != 0) && (val != 1))
+     if (acer_parse_byte(buf, count, 1, &val))
          return -EINVAL;
      err = acer_write_switch(WMID_GUID4, ACER_WMID_SET_GAMING_PROFILE_METHODID,
                              val ? 0x1000000000010 : 0x10);
@@ -3930,9 +3944,7 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
  static ssize_t predator_backlight_timeout_store(struct device *dev, struct device_attribute *attr,const char *buf, size_t count){
      int err;
      u8 val;
-       if (sscanf(buf, "%hhd", &val) != 1)
-         return -EINVAL;
-       if ((val != 0) && (val != 1))
+     if (acer_parse_byte(buf, count, 1, &val))
          return -EINVAL;
      err = acer_write_switch(WMID_GUID3, ACER_WMID_SET_FUNCTION,
                              val ? 0x1E0000088402 : 0x88402);
@@ -3964,9 +3976,7 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
  static ssize_t predator_boot_animation_sound_store(struct device *dev, struct device_attribute *attr,const char *buf, size_t count){
      int err;
      u8 val;
-       if (sscanf(buf, "%hhd", &val) != 1)
-         return -EINVAL;
-       if ((val != 0) && (val != 1))
+     if (acer_parse_byte(buf, count, 1, &val))
          return -EINVAL;
      err = acer_write_switch(WMID_GUID4, ACER_WMID_SET_GAMING_MISC_SETTING_METHODID,
                              val ? 0x106 : 0x6);
@@ -4322,62 +4332,24 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out)
  static ssize_t four_zoned_rgb_kb_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count) {
      acpi_status status;
  
+     static const u8 limits[] = { 7, 9, 100, 2, 255, 255, 255 };
      int mode, speed, brightness, direction, red, green, blue;
-     char input_buf[30];
-     char *token;
-     char *input_ptr = input_buf;
-     size_t len = min(count, sizeof(input_buf) - 1);
- 
-     strscpy(input_buf, buf, sizeof(input_buf));
- 
-     if(input_buf[len-1] == '\n'){
-         input_buf[len-1] = '\0';
-     } else {
-         input_buf[len] = '\0';
-     }
- 
-     token = strsep(&input_ptr, ",");
-     if (!token || kstrtoint(token, 10, &mode) || mode < 0 || mode > 7) {
-         pr_err("Invalid mode value.\n");
+     int values[ARRAY_SIZE(limits)];
+     char input[30];
+
+     if (acer_copy_record(input, sizeof(input), buf, count) ||
+         acer_parse_fields(input, values, limits, ARRAY_SIZE(limits)))
          return -EINVAL;
-     }
- 
-     token = strsep(&input_ptr, ",");
-     if (!token || kstrtoint(token, 10, &speed) || speed < 0 || speed > 9) {
-         pr_err("Invalid speed value.\n");
+     mode = values[0];
+     speed = values[1];
+     brightness = values[2];
+     direction = values[3];
+     red = values[4];
+     green = values[5];
+     blue = values[6];
+     if ((mode == 3 || mode == 4) && !direction)
          return -EINVAL;
-     }
- 
-     token = strsep(&input_ptr, ",");
-     if (!token || kstrtoint(token, 10, &brightness) || brightness < 0 || brightness > 100) {
-         pr_err("Invalid brightness value.\n");
-         return -EINVAL;
-     }
- 
-     token = strsep(&input_ptr, ",");
-     if (!token || kstrtoint(token, 10, &direction) || ((direction <= 0) && (mode == 0x3 || mode == 0x4 )) || direction < 0 || direction > 2) {
-         pr_err("Invalid direction value.\n");
-         return -EINVAL;
-     }
- 
-     token = strsep(&input_ptr, ",");
-     if (!token || kstrtoint(token, 10, &red) || red < 0 || red > 255) {
-         pr_err("Invalid red value.\n");
-         return -EINVAL;
-     }
- 
-     token = strsep(&input_ptr, ",");
-     if (!token || kstrtoint(token, 10, &green) || green < 0 || green > 255) {
-         pr_err("Invalid green value.\n");
-         return -EINVAL;
-     }
- 
-     token = strsep(&input_ptr, ",");
-     if (!token || kstrtoint(token, 10, &blue) || blue < 0 || blue > 255) {
-         pr_err("Invalid blue value.\n");
-         return -EINVAL;
-     }
- 
+
      switch (mode) {
          case 0x0:  // Static mode: Ignore speed and direction
              speed = 0;
@@ -4401,13 +4373,9 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out)
              break;
          case 0x4:  // Shifting mode: No restrictions (all values allowed)
              break;
-         case 0x5:  // Zoom mode: Ignore direction
-             direction = 0;
-             break;
-         case 0x6:  // Meteor mode: Ignore direction
-             direction = 0;
-             break;
-         case 0x7:  // Twinkling mode: Ignore direction
+         case 0x5: /* Zoom */
+         case 0x6: /* Meteor */
+         case 0x7: /* Twinkling */
              direction = 0;
              break;
          default:
@@ -4586,41 +4554,29 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out)
  }
  
  static ssize_t per_zoned_rgb_kb_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count) {
-     int i = 0;
-     size_t len;
-     char *token;
-     char str_buf[34];
+     char input[34], *cursor = input;
      struct per_zone_color colors;
-     char *input_ptr = str_buf;
-     len = min(count, sizeof(str_buf) - 1);
-     strscpy(str_buf, buf, sizeof(str_buf));
-     if(str_buf[len-1] == '\n'){
-         str_buf[len-1] = '\0';
-     } else {
-         str_buf[len] = '\0';
-     }
- 
+     u64 zones[4];
+     u8 brightness;
      acpi_status status;
- 
-     /* zone1,zone2,zone3,zone4 */
-     
-     while ((token = strsep(&input_ptr, ",")) && i < 4) {
-         if (strlen(token) != 6) {
-             pr_err("Invalid rgb length: %s (%lu) (must be 3 bytes)\n", token, strlen(token));
-             return -EINVAL;
-         }
-         if (kstrtoull(token, 16, &((u64 *)&colors)[i])) {
-             pr_err("Invalid hex value: %s\n", token);
-             return -EINVAL;
-         }
-         i++;
-     }
- 
-     if (!token || kstrtoint(token, 10, &colors.brightness) || colors.brightness < 0 || colors.brightness > 100) {
-         pr_err("Invalid brightness value.\n");
+
+     if (acer_copy_record(input, sizeof(input), buf, count))
          return -EINVAL;
+     for (int i = 0; i < ARRAY_SIZE(zones); i++) {
+         char *token = strsep(&cursor, ",");
+
+         if (!token || strlen(token) != 6 ||
+             strspn(token, "0123456789abcdefABCDEF") != 6 ||
+             kstrtoull(token, 16, &zones[i]))
+             return -EINVAL;
      }
- 
+     if (!cursor || acer_parse_byte(cursor, strlen(cursor), 100, &brightness))
+         return -EINVAL;
+     colors = (struct per_zone_color) {
+         .zone1 = zones[0], .zone2 = zones[1], .zone3 = zones[2], .zone4 = zones[3],
+         .brightness = brightness,
+     };
+
      /* set per zone colors */
      status = set_per_zone_color(&colors);
      if(ACPI_FAILURE(status)){
