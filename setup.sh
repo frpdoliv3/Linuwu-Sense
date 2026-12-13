@@ -180,6 +180,7 @@ uninstall() {
 
   array=(
     "${MODULE_BLACKLIST_FILE}"
+    "/usr/local/lib/linuwu-sense/state.py"
     "${MODULE_LOAD_FILE}"
     "${SERVICE_DIR}/${SERVICE_NAME}"
   )
@@ -242,7 +243,7 @@ install_drivers() {
     return 1
   fi
 
-  install_service
+  install_service || return 1
 
   echo "blacklist ${MODULE_BLACKLIST}" > "${MODULE_BLACKLIST_FILE}"
   echo "${MODULE_LOAD}" > "${MODULE_LOAD_FILE}"
@@ -267,7 +268,7 @@ install_service() {
     return 1
   fi
 
-  cp "${SERVICE_NAME}" "${SERVICE_DIR}"
+  make install-state || return 1
 
   # Enable and start the service
   systemctl daemon-reload
@@ -296,6 +297,11 @@ show_service_status() {
 }
 
 perform_install() {
+  if [[ ! -x /usr/bin/python3 ]]; then
+    echo "Python 3 is required for state persistence."
+    return 1
+  fi
+
   local skip_drivers=$1
   local is_update=$2
   local result=1

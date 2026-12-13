@@ -114,6 +114,8 @@ remove_manual_installation() {
 remove_config_files() {
     print_status "Removing configuration files..."
     
+    rm -f /usr/local/lib/linuwu-sense/state.py
+
     # Remove systemd service file
     if [ -f "/etc/systemd/system/$SERVICE_NAME" ]; then
         rm -f "/etc/systemd/system/$SERVICE_NAME"

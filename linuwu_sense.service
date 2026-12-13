@@ -1,10 +1,21 @@
 [Unit]
-Description=Unload linuwu_sense at shutdown
+Description=Restore and save Linuwu Sense profiles and keyboard lighting
+After=systemd-modules-load.service
 
 [Service]
 Type=oneshot
 RemainAfterExit=true
-ExecStop=/sbin/rmmod linuwu_sense 
+StateDirectory=linuwu-sense
+StateDirectoryMode=0700
+RuntimeDirectory=linuwu-sense
+RuntimeDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=full
+# Only controls that completed startup are eligible for saving on stop.
+ExecStart=-/usr/bin/python3 -I /usr/local/lib/linuwu-sense/state.py restore
+ExecStop=/usr/bin/python3 -I /usr/local/lib/linuwu-sense/state.py save
 
 [Install]
 WantedBy=multi-user.target

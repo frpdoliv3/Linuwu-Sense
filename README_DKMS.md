@@ -14,7 +14,7 @@ Before installing, ensure you have:
   # or
   sudo apt-get install linux-headers-$(uname -r)
   ```
-- `systemd` (for service management)
+- `systemd` and Python 3.8+ (for saving and restoring settings)
 - Root privileges
 
 ## Installation Methods
@@ -75,8 +75,8 @@ Run these commands from the project root for a fresh installation.
 
 5. **Install the service:**
    ```bash
-   # Copy the service file
-   sudo cp linuwu_sense.service /etc/systemd/system/
+   # Install the state helper and unit
+   sudo make install-state
 
    # Apply changes to systemd
    sudo systemctl daemon-reload
@@ -117,6 +117,7 @@ To uninstall the drivers:
    sudo make dkms-remove
 
    # Remove installed files
+   sudo rm -f /usr/local/lib/linuwu-sense/state.py
    sudo rm -f /etc/modprobe.d/blacklist-acer_wmi.conf
    sudo rm -f /etc/modules-load.d/linuwu_sense.conf
    sudo rm -f /etc/systemd/system/linuwu_sense.service
