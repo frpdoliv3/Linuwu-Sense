@@ -77,6 +77,8 @@ The service tracks each available control under `/run/linuwu-sense/`. It skips s
 
 On first restore, each missing JSON file falls back to the corresponding legacy file (`/etc/predator_state` or `/etc/four_zone_kb_state`). The legacy files remain untouched. The next successful save creates the new files. Check `journalctl -u linuwu_sense.service` for rejected settings or failed saves.
 
+To reset power settings, stop `linuwu_sense.service`, move both `/var/lib/linuwu-sense/power.json` and `/etc/predator_state` aside if present, then start the service. With neither file present, the helper enables automatic fans and selects Eco on battery and Balanced on AC. Models that support only one of these profiles use it for both. If the reset fails, the service skips saving power settings. Keyboard settings are independent.
+
 For manual module reloads, stop the service before unloading and start it after reloading. A direct `rmmod` does not save settings. Uninstallation leaves saved profiles in place.
 
 On supported models the root-only `power_profiles` sysfs control contains two comma-separated triplets, battery first, then AC. Each triplet contains the CPU fan percentage, GPU fan percentage and firmware profile ID. The keyboard's read-only `active_mode` selects `four_zone_mode` or `per_zone_mode`.

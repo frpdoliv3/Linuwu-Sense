@@ -31,8 +31,34 @@ class StateTests(unittest.TestCase):
         self.profiles.write_text("0,0,6,40,70,4\n")
         self.saved = state.STATE / "power.json"
 
+    def test_reset_applies_defaults_before_saving(self):
+        self.assertEqual(state.run(state.restore), 0)
+        self.assertEqual(self.profiles.read_text(), "0,0,6,0,0,1")
+        self.assertEqual(state.run(state.save), 0)
+        self.assertEqual(json.loads(self.saved.read_text())["values"], [0, 0, 6, 0, 0, 1])
+
+    def test_failed_reset_does_not_enable_saving(self):
+        with patch.object(Path, "open", side_effect=OSError(errno.EIO, "write")) as opener, \
+                redirect_stderr(io.StringIO()):
+            self.assertEqual(state.run(state.restore), 1)
+            opener.assert_called_once()
+        self.assertFalse((state.RUNTIME / self.sense.name).exists())
+        self.assertEqual(state.run(state.save), 0)
+        self.assertFalse(self.saved.exists())
+
+    def test_rejected_saved_profile_never_falls_back_to_defaults(self):
+        state.atomic_save(self.saved, state.POWER, [20, 20, 6, 70, 80, 5])
+        before = self.saved.read_bytes()
+        with patch.object(state, "write_control", side_effect=OSError(errno.EINVAL, "profile")) as write, \
+                redirect_stderr(io.StringIO()):
+            self.assertEqual(state.run(state.restore), 1)
+            write.assert_called_once()
+        self.assertEqual(state.run(state.save), 0)
+        self.assertEqual(self.saved.read_bytes(), before)
+
     def test_round_trip(self):
         self.assertEqual(state.run(state.restore), 0)
+        self.profiles.write_text("0,0,6,40,70,4\n")
         self.assertEqual(state.run(state.save), 0)
         self.assertEqual(self.saved.stat().st_mode & 0o777, 0o600)
         self.profiles.write_text("0,0,1,0,0,1")

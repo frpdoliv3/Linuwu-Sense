@@ -78,6 +78,29 @@ class PowerTransitions(unittest.TestCase):
         self.assertEqual(state.run(state.save), 0)
         self.assertEqual(json.loads(self.path.read_text())["values"], expected)
 
+    def test_clean_start_uses_supported_defaults(self):
+        def write_control(directory, attribute, values):
+            payload = state.encode(attribute, values).encode("ascii")
+            result = self.driver.store(payload)
+            if result < 0:
+                raise OSError(-result, "power_profiles")
+            self.assertEqual(result, len(payload))
+
+        eco, balanced = 1 << 6, 1 << 1
+        for mask, battery, ac in ((eco | balanced, 6, 1), (balanced, 1, 1), (eco, 6, 6)):
+            for on_ac in (False, True):
+                with self.subTest(mask=mask, on_ac=on_ac):
+                    self.start(on_ac)
+                    self.path.unlink()
+                    previous = self.driver.set_supported_profiles(mask)
+                    try:
+                        with patch.object(state, "write_control", write_control):
+                            self.assertEqual(state.run(state.restore), 0)
+                        self.check_active(f"0,0,{ac if on_ac else battery}")
+                        self.check_stop([0, 0, battery, 0, 0, ac])
+                    finally:
+                        self.driver.set_supported_profiles(previous)
+
     def test_one_snapshot_even_if_firmware_read_fails(self):
         for on_ac in (False, True):
             for failed_read in (1, 2):

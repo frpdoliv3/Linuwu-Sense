@@ -85,6 +85,13 @@ static acpi_status WMI_gaming_execute_u64(u32 method, u64 value, u64 *out)
 static acpi_status acer_set_fan_speed(int cpu, int gpu);
 #include "power_callbacks.h"
 
+int set_supported_profiles(int mask)
+{
+    int previous = supported_profile_mask;
+    supported_profile_mask = mask;
+    return previous;
+}
+
 int store(const char *settings)
 {
     return power_profiles_store(NULL, NULL, settings, strlen(settings));
