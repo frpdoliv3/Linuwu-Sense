@@ -61,8 +61,18 @@ done
 # DKMS marks installed builds with kernel-<release>-<arch> links. Reading
 # these avoids executing old dkms.conf files or installing build-only trees.
 modules=/lib/modules
+# Keep the release list outside the package directories removed by DKMS.
+pending=$database/.linuwu_sense-pending
 declare -A installed=()
 if [[ $1 != remove ]]; then
+    if [[ -e $pending || -L $pending ]]; then
+        [[ -f $pending && ! -L $pending ]] || fail "Invalid migration file at $pending"
+        while IFS= read -r release || [[ -n $release ]]; do
+            [[ $release =~ ^[[:alnum:]][[:alnum:].+_~-]*$ ]] ||
+                fail "Invalid kernel release in $pending"
+            installed[$release]=1
+        done < "$pending"
+    fi
     for package in "${registered[@]}"; do
         for active in "$database/${package%/*}"/kernel-*; do
             [[ -L $active ]] || continue
@@ -159,6 +169,14 @@ stage_source() (
         for release in "${!installed[@]}"; do
             echo "Will reinstall $current for $release after DKMS registration."
         done
+        # Publish the full set before the first destructive call. On retry
+        # merge it with any releases DKMS managed to reinstall.
+        if (( ${#installed[@]} )); then
+            local record
+            record=$(mktemp "$database/.linuwu_sense-pending.XXXXXXXX")
+            printf '%s\n' "${!installed[@]}" > "$record"
+            mv -T -- "$record" "$pending"
+        fi
         retire_registered add
         dkms add -m "${current%/*}" -v "$version"
         restore_kernels
@@ -176,3 +194,5 @@ if [[ $1 == add ]]; then
 else
     retire_registered remove
 fi
+# A failed registration or rebuild exits before reaching this point.
+rm -f -- "$pending"

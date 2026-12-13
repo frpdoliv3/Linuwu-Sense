@@ -143,6 +143,8 @@ If you encounter issues:
 
 During an upgrade, `make dkms-add` checks the headers for every kernel with an installed Linuwu Sense module before removing any registration. If headers are missing, install the matching headers and retry. The installer rebuilds each previously installed release and reports a recovery command for any failed build. Only the running kernel gets a live driver reload.
 
+If registration or rebuilding fails, retry the same install command. The installer records the releases in `/var/lib/dkms/.linuwu_sense-pending` before removing registrations and clears the list after a successful migration or explicit removal.
+
 For a kernel that did not have this driver installed, replace `<kernel_version>` with its release and run the following command.
 
 ```bash
