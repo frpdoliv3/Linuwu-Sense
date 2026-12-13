@@ -165,6 +165,76 @@ class StateTests(unittest.TestCase):
         self.assertEqual(state.run(state.restore), 0)
         self.assertEqual(self.profiles.read_text(), "20,20,6,70,80,5")
 
+    def test_rebound_device_requires_a_new_restore(self):
+        state.atomic_save(self.saved, state.POWER, [20, 30, 6, 70, 80, 5])
+        before = self.saved.read_bytes()
+        self.assertEqual(state.run(state.restore), 0)
+        self.sense.rename(state.DEVICE / "detached")
+        self.assertEqual(state.run(state.save), 0)
+        self.assertEqual(self.saved.read_bytes(), before)
+
+        self.sense.mkdir()
+        self.profiles.write_text("0,0,6,0,0,1")
+        with redirect_stderr(io.StringIO()) as log:
+            self.assertEqual(state.run(state.save), 0)
+        self.assertIn(self.sense.name, log.getvalue())
+        self.assertEqual(self.saved.read_bytes(), before)
+
+        self.assertEqual(state.run(state.restore), 0)
+        self.assertEqual(self.profiles.read_text(), "20,30,6,70,80,5")
+        self.profiles.write_text("30,30,6,70,80,4")
+        self.assertEqual(state.run(state.save), 0)
+        self.assertEqual(json.loads(self.saved.read_text())["values"], [30, 30, 6, 70, 80, 4])
+
+    def test_replaced_keyboard_does_not_disable_power_save(self):
+        path = state.STATE / "keyboard.json"
+        state.atomic_save(path, state.EFFECT, [1, 2, 70, 0, 0, 1, 2])
+        before = path.read_bytes()
+        (self.keyboard / "active_mode").write_text(state.EFFECT)
+        (self.keyboard / state.EFFECT).touch()
+        self.assertEqual(state.run(state.restore), 0)
+        self.keyboard.rename(state.DEVICE / "detached")
+        self.keyboard.mkdir()
+        (self.keyboard / "active_mode").write_text(state.EFFECT)
+        (self.keyboard / state.EFFECT).write_text("0,0,0,0,0,0,0")
+        with redirect_stderr(io.StringIO()) as log:
+            self.assertEqual(state.run(state.save), 0)
+        self.assertIn(self.keyboard.name, log.getvalue())
+        self.assertEqual(path.read_bytes(), before)
+        self.assertTrue(self.saved.exists())
+
+    def test_control_replaced_during_read_is_not_saved(self):
+        state.atomic_save(self.saved, state.POWER, [20, 30, 6, 70, 80, 5])
+        self.assertEqual(state.run(state.restore), 0)
+        before = self.saved.read_bytes()
+        read_control = state.read_control
+
+        def rebind(directory, attribute):
+            self.profiles.rename(self.sense / "detached")
+            self.profiles.write_text("0,0,6,0,0,1")
+            return read_control(directory, attribute)
+
+        with patch.object(state, "read_control", rebind), redirect_stderr(io.StringIO()):
+            self.assertEqual(state.run(state.save), 1)
+        self.assertEqual(self.saved.read_bytes(), before)
+
+    def test_device_replaced_during_restore_never_becomes_ready(self):
+        state.atomic_save(self.saved, state.POWER, [20, 30, 6, 70, 80, 5])
+        before = self.saved.read_bytes()
+        restore = state.restore
+
+        def rebind(directory, path, power):
+            restore(directory, path, power)
+            self.sense.rename(state.DEVICE / "detached")
+            self.sense.mkdir()
+            self.profiles.write_text("0,0,6,0,0,1")
+
+        with patch.object(state, "restore", rebind), redirect_stderr(io.StringIO()):
+            self.assertEqual(state.run(state.restore), 1)
+        self.assertFalse((state.RUNTIME / self.sense.name).exists())
+        self.assertEqual(state.run(state.save), 0)
+        self.assertEqual(self.saved.read_bytes(), before)
+
     def test_failed_restore_does_not_disable_other_controls(self):
         (self.keyboard / "active_mode").write_text(state.EFFECT)
         (self.keyboard / state.EFFECT).write_text("1,2,70,0,0,1,2")

@@ -147,7 +147,17 @@ def restore(directory, path, power):
     write_control(directory, attribute, values)
 
 
-def save(directory, path, power):
+def control_identity(directory, power):
+    """Identify both the sysfs group and the control recreated on a bind."""
+    try:
+        group = directory.stat()
+        control = (directory / (POWER if power else "active_mode")).stat()
+    except FileNotFoundError:
+        return None
+    return f"{group.st_dev}:{group.st_ino} {control.st_dev}:{control.st_ino}\n".encode("ascii")
+
+
+def save(directory, path, power, identity=None):
     attribute = POWER if power else (directory / "active_mode").read_text().strip()
     if not power and attribute not in KEYBOARD:
         raise ValueError("unknown active keyboard mode")
@@ -160,6 +170,8 @@ def save(directory, path, power):
         raise
     if not power and (directory / "active_mode").read_text().strip() != attribute:
         raise OSError("keyboard mode changed during save")
+    if identity is not None and control_identity(directory, power) != identity:
+        raise OSError("device changed during save")
     atomic_save(path, attribute, values)
 
 
@@ -177,11 +189,20 @@ def run(action):
                 ready.unlink(missing_ok=True)
             elif not ready.is_file():
                 continue
-            if not (directory / (POWER if power else "active_mode")).exists():
+            identity = control_identity(directory, power)
+            if identity is None:
                 continue
-            action(directory, path, power)
             if action is restore:
-                ready.touch(mode=0o600, exist_ok=False)
+                restore(directory, path, power)
+                if control_identity(directory, power) != identity:
+                    raise OSError("device changed during restore")
+                fd = os.open(ready, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as marker:
+                    marker.write(identity)
+            elif read_file(ready) == identity:
+                save(directory, path, power, identity)
+            else:
+                print(f"Skipping save for {group} until the device is restored", file=sys.stderr)
         except (OSError, ValueError, struct.error, RecursionError) as error:
             print(f"{action.__name__} {group}: {error}", file=sys.stderr)
             failed = True
