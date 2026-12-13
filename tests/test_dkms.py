@@ -220,6 +220,22 @@ exec ./working-dkms "$@"
             self.execute("bash", "-c", script + "\n" + action, success=False)
         self.assertFalse(self.log.exists())
 
+    def test_make_uninstall_preserves_shared_permission_policy(self):
+        self.stub("getent", """if [[ $1 == group ]]; then
+    echo linuwu_sense:x:1234:alice,bob
+else
+    exec /usr/bin/getent "$@"
+fi
+""")
+        self.stub("sudo", """echo "$*" >> privileged
+if [[ $1 == systemctl && $2 == show ]]; then echo not-found; fi
+""")
+        self.execute("make", "uninstall")
+        calls = (self.root / "privileged").read_text()
+        self.assertIn("make dkms-remove", calls)
+        for action in ("groupdel", "gpasswd", "/etc/tmpfiles.d/linuwu_sense.conf"):
+            self.assertNotIn(action, calls)
+
     def test_unknown_directory_survives_add_and_remove(self):
         self.current.mkdir()
         marker = self.current / "keep"
