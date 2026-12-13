@@ -81,7 +81,9 @@ For manual module reloads, stop the service before unloading and start it after 
 
 On supported models the root-only `power_profiles` sysfs control contains two comma-separated triplets, battery first, then AC. Each triplet contains the CPU fan percentage, GPU fan percentage and firmware profile ID. The keyboard's read-only `active_mode` selects `four_zone_mode` or `per_zone_mode`.
 
-Run the hardware-independent tests from the project directory with `python3 -B -m unittest discover -s tests`.
+If a power switch fails, `power_profiles` keeps the last valid settings for each power source. The active settings can differ until the driver successfully applies a profile again. Manual changes update only the affected settings, including automatic fan control when selecting Quiet or Eco.
+
+Run the hardware-independent tests from the project directory with `python3 -B -m unittest discover -s tests`. The power transition tests use `cc` to compile the driver callbacks with simulated firmware.
 
 ## 🛠️ Usage
 
