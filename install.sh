@@ -83,7 +83,7 @@ check_dependencies() {
 backup_existing() {
     print_status "Checking for existing installation..."
     
-    if [[ -L "/var/lib/dkms/$PACKAGE_NAME/$PACKAGE_VERSION/source" ]]; then
+    if bash ./dkms-source.sh registered; then
         print_warning "Existing DKMS installation found"
         read -p "Do you want to remove the existing installation? (y/N): " -n 1 -r
         echo
@@ -321,6 +321,7 @@ main() {
     
     check_root
     check_dependencies
+    bash ./dkms-source.sh check
     backup_existing
     unload_conflicting_modules
     install_dkms_module

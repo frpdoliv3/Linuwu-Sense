@@ -58,8 +58,6 @@ is_module_installed() {
 
 # Get current driver name and version
 get_name_and_version() {
-  local SOURCE_DIR
-  local dir
 
   if ! is_command_available dkms; then
     pause
@@ -74,15 +72,10 @@ get_name_and_version() {
     exit 1
   fi
 
-  if is_module_installed "${MODULE_NAME}"; then
-    if [[ -L "/var/lib/dkms/$MODULE_NAME/$MODULE_VERSION/source" ]]; then
-      SOURCE_DIR="/usr/src/${MODULE_NAME}-"
-      for dir in "${SOURCE_DIR}"*; do
-        CURRENT_VERSION="${dir#${SOURCE_DIR}}"
-      done
-    else
-      LEGACY="Found"
-    fi
+  if bash ./dkms-source.sh registered; then
+    CURRENT_VERSION="$MODULE_VERSION"
+  elif is_module_installed "${MODULE_NAME}"; then
+    LEGACY="Found"
   fi
   return 0
 }
@@ -306,6 +299,8 @@ perform_install() {
   local skip_drivers=$1
   local is_update=$2
   local result=1
+
+  bash ./dkms-source.sh check || return 1
 
   # If this is an update/reinstall, perform cleanup first
   if [ "$is_update" = true ]; then

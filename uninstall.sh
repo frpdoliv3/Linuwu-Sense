@@ -85,7 +85,7 @@ unload_modules() {
 remove_dkms() {
     print_status "Removing DKMS installation..."
     
-    if [[ -L "/var/lib/dkms/$PACKAGE_NAME/$PACKAGE_VERSION/source" ]]; then
+    if bash ./dkms-source.sh registered; then
         make dkms-remove
         print_success "DKMS installation removed"
     else
@@ -179,7 +179,7 @@ verify_uninstallation() {
     fi
     
     # Check if DKMS installation is removed
-    if [[ ! -L "/var/lib/dkms/$PACKAGE_NAME/$PACKAGE_VERSION/source" ]]; then
+    if ! bash ./dkms-source.sh registered; then
         print_success "DKMS installation is removed"
     else
         print_error "DKMS installation still exists"

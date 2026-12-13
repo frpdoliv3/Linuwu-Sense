@@ -49,6 +49,8 @@ Run these commands from the project root for a fresh installation.
 
    This installs only the required source and build files with root ownership under `/usr/src/linuwu_sense-1.0`. Adding a checkout directly can preserve user ownership of scripts used for future privileged rebuilds.
 
+   Reinstallation recognizes both `linuwu-sense` (1.0 or 1.0.0) and `linuwu_sense` (1.0). It replaces registered sources with root-owned files before retiring old registrations. If a source directory has no matching registration, inspect it and move it aside manually. The installer will leave it alone.
+
 2. **Install the module:**
    ```bash
    sudo dkms install -m linuwu_sense -v 1.0

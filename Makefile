@@ -9,7 +9,6 @@ MODNAME := linuwu_sense
 REAL_USER := $(shell echo $${SUDO_USER:-$$(whoami)})
 REAL_HOME := $(shell getent passwd $(REAL_USER) | cut -d: -f6)
 PKGVER  := $(shell sed -n 's/^PACKAGE_VERSION="\([0-9.]*\)"$$/\1/p' dkms.conf)
-SRCDIR  := /usr/src/$(MODNAME)-$(PKGVER)
 
 all:
 	$(MAKE) --no-print-directory -f "$(KDIR)/Makefile" M="$(PWD)" modules
@@ -77,28 +76,19 @@ uninstall:
 # the build scripts on future kernel upgrades. Never preserve checkout owners.
 .PHONY: dkms-stage dkms-add dkms-remove
 dkms-stage:
-	@test -n "$(PKGVER)" && test "$(SRCDIR)" = "/usr/src/linuwu_sense-$(PKGVER)"
-	@test "$(CURDIR)" != "$(SRCDIR)" && test -f src/linuwu_sense.c && test -f dkms-sign.sh
-	@if test -L "/var/lib/dkms/$(MODNAME)/$(PKGVER)/source"; then \
-		test "$$(readlink -m "/var/lib/dkms/$(MODNAME)/$(PKGVER)/source")" = "$(SRCDIR)" || \
-		{ echo "Unexpected DKMS source link, refusing to replace it."; exit 1; }; \
-	fi
-	rm -rf -- "$(SRCDIR)"
-	install -d -o root -g root -m 0755 "$(SRCDIR)" "$(SRCDIR)/src"
-	install -o root -g root -m 0644 Makefile dkms.conf "$(SRCDIR)/"
-	install -o root -g root -m 0644 src/linuwu_sense.c "$(SRCDIR)/src/"
-	install -o root -g root -m 0755 dkms-sign.sh "$(SRCDIR)/"
-	# Older installs left user-owned files here. Replace them before even
-	# asking DKMS to remove the previous build, as it sources dkms.conf.
-	if test -L "/var/lib/dkms/$(MODNAME)/$(PKGVER)/source"; then \
-		dkms remove -m $(MODNAME) -v $(PKGVER) --all; \
-	fi
+	bash ./dkms-source.sh stage
 
 dkms-add: dkms-stage
 	dkms add -m $(MODNAME) -v $(PKGVER)
 
-dkms-remove: dkms-stage
-	rm -rf -- "$(SRCDIR)"
+dkms-remove:
+	bash ./dkms-source.sh remove
+
+# Refuse ambiguous installations before changing the running system.
+.PHONY: check-dkms-source
+install: check-dkms-source
+check-dkms-source:
+	@bash ./dkms-source.sh check
 
 # Installs via DKMS, so the module is automatically rebuilt for every
 # future kernel upgrade instead of only working for $(KVER) as of today.
