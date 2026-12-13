@@ -35,6 +35,15 @@ all:
 	fi
 	# --- end auto sign block ---
 
+# This target also changes boot configuration and reloads the live driver.
+# Check before stopping services, removing any build or blacklisting acer_wmi.
+.PHONY: check-running-kernel
+install: check-running-kernel
+check-running-kernel:
+ifneq ($(KVER),$(shell uname -r))
+	$(error make install requires the running kernel. To build for another release, register the current sources first and use dkms install -m $(MODNAME) -v $(PKGVER) -k $(KVER))
+endif
+
 clean:
 	$(MAKE) --no-print-directory -f "$(KDIR)/Makefile" M="$(PWD)" clean
 
@@ -166,4 +175,3 @@ install:
 	-sudo -u $(REAL_USER) update-desktop-database $(REAL_HOME)/.local/share/applications 2>/dev/null
 	-sudo -u $(REAL_USER) gtk-update-icon-cache -f $(REAL_HOME)/.local/share/icons/hicolor 2>/dev/null
 	@echo "Module $(MODNAME) installed and configured to load at boot."
-
