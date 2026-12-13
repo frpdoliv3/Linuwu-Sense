@@ -1344,76 +1344,41 @@ static struct quirk_entry quirk_acer_nitro = {
      return status;
  }
  
+ static acpi_status acer_ec_read(u8 offset, u8 mask, u32 *value)
+ {
+     u8 result;
+
+     if (ec_read(offset, &result))
+         return AE_ERROR;
+     *value = (result & mask) >> __ffs(mask);
+     return AE_OK;
+ }
+
  static acpi_status AMW0_get_u32(u32 *value, u32 cap)
  {
-     int err;
-     u8 result;
- 
      switch (cap) {
      case ACER_CAP_MAILLED:
-         switch (quirks->mailled) {
-         default:
-             err = ec_read(0xA, &result);
-             if (err)
-                 return AE_ERROR;
-             *value = (result >> 7) & 0x1;
-             return AE_OK;
-         }
-         break;
+         return acer_ec_read(0x0A, BIT(7), value);
      case ACER_CAP_WIRELESS:
          switch (quirks->wireless) {
          case 1:
-             err = ec_read(0x7B, &result);
-             if (err)
-                 return AE_ERROR;
-             *value = result & 0x1;
-             return AE_OK;
+             return acer_ec_read(0x7B, BIT(0), value);
          case 2:
-             err = ec_read(0x71, &result);
-             if (err)
-                 return AE_ERROR;
-             *value = result & 0x1;
-             return AE_OK;
+             return acer_ec_read(0x71, BIT(0), value);
          case 3:
-             err = ec_read(0x78, &result);
-             if (err)
-                 return AE_ERROR;
-             *value = result & 0x1;
-             return AE_OK;
+             return acer_ec_read(0x78, BIT(0), value);
          default:
-             err = ec_read(0xA, &result);
-             if (err)
-                 return AE_ERROR;
-             *value = (result >> 2) & 0x1;
-             return AE_OK;
+             return acer_ec_read(0x0A, BIT(2), value);
          }
-         break;
      case ACER_CAP_BLUETOOTH:
-         switch (quirks->bluetooth) {
-         default:
-             err = ec_read(0xA, &result);
-             if (err)
-                 return AE_ERROR;
-             *value = (result >> 4) & 0x1;
-             return AE_OK;
-         }
-         break;
+         return acer_ec_read(0x0A, BIT(4), value);
      case ACER_CAP_BRIGHTNESS:
-         switch (quirks->brightness) {
-         default:
-             err = ec_read(0x83, &result);
-             if (err)
-                 return AE_ERROR;
-             *value = result;
-             return AE_OK;
-         }
-         break;
+         return acer_ec_read(0x83, U8_MAX, value);
      default:
          return AE_ERROR;
      }
-     return AE_OK;
  }
- 
+
  static acpi_status AMW0_set_u32(u32 value, u32 cap)
  {
      struct wmab_args args;
@@ -1422,25 +1387,20 @@ static struct quirk_entry quirk_acer_nitro = {
      args.ebx = value ? (1<<8) : 0;
      args.ecx = args.edx = 0;
  
+     if (value > (cap == ACER_CAP_BRIGHTNESS ? max_brightness : 1))
+         return AE_BAD_PARAMETER;
+
      switch (cap) {
      case ACER_CAP_MAILLED:
-         if (value > 1)
-             return AE_BAD_PARAMETER;
          args.ebx |= ACER_AMW0_MAILLED_MASK;
          break;
      case ACER_CAP_WIRELESS:
-         if (value > 1)
-             return AE_BAD_PARAMETER;
          args.ebx |= ACER_AMW0_WIRELESS_MASK;
          break;
      case ACER_CAP_BLUETOOTH:
-         if (value > 1)
-             return AE_BAD_PARAMETER;
          args.ebx |= ACER_AMW0_BLUETOOTH_MASK;
          break;
      case ACER_CAP_BRIGHTNESS:
-         if (value > max_brightness)
-             return AE_BAD_PARAMETER;
          switch (quirks->brightness) {
          default:
              return ec_write(0x83, value);
@@ -1453,6 +1413,28 @@ static struct quirk_entry quirk_acer_nitro = {
      return wmab_execute(&args, NULL);
  }
  
+ /* Validate the wire size before copying a fixed-format firmware reply. */
+ static acpi_status acer_wmi_buffer(const char *guid, u32 method, void *params,
+                                    size_t size, void *reply, size_t length)
+ {
+     struct acpi_buffer input = { size, params };
+     struct acpi_buffer output = { ACPI_ALLOCATE_BUFFER, NULL };
+     union acpi_object *obj;
+     acpi_status status;
+
+     status = wmi_evaluate_method(guid, 0, method, &input, &output);
+     obj = output.pointer;
+     if (ACPI_SUCCESS(status)) {
+         if (!obj || obj->type != ACPI_TYPE_BUFFER || !obj->buffer.pointer ||
+             obj->buffer.length != length)
+             status = AE_ERROR;
+         else
+             memcpy(reply, obj->buffer.pointer, length);
+     }
+     kfree(obj);
+     return status;
+ }
+
  static acpi_status __init AMW0_find_mailled(void)
  {
      struct wmab_args args;
@@ -1630,7 +1612,6 @@ static struct quirk_entry quirk_acer_nitro = {
  static acpi_status WMID_get_u32(u32 *value, u32 cap)
  {
      acpi_status status;
-     u8 tmp;
      u32 result, method_id = 0;
  
      switch (cap) {
@@ -1648,9 +1629,7 @@ static struct quirk_entry quirk_acer_nitro = {
          break;
      case ACER_CAP_MAILLED:
          if (quirks->mailled == 1) {
-             ec_read(0x9f, &tmp);
-             *value = tmp & 0x1;
-             return 0;
+             return acer_ec_read(0x9f, BIT(0), value);
          }
          fallthrough;
      default:
@@ -1669,30 +1648,23 @@ static struct quirk_entry quirk_acer_nitro = {
      u32 method_id = 0;
      char param;
  
+     if (value > (cap == ACER_CAP_BRIGHTNESS ? max_brightness : 1))
+         return AE_BAD_PARAMETER;
+
      switch (cap) {
      case ACER_CAP_BRIGHTNESS:
-         if (value > max_brightness)
-             return AE_BAD_PARAMETER;
          method_id = ACER_WMID_SET_BRIGHTNESS_METHODID;
          break;
      case ACER_CAP_WIRELESS:
-         if (value > 1)
-             return AE_BAD_PARAMETER;
          method_id = ACER_WMID_SET_WIRELESS_METHODID;
          break;
      case ACER_CAP_BLUETOOTH:
-         if (value > 1)
-             return AE_BAD_PARAMETER;
          method_id = ACER_WMID_SET_BLUETOOTH_METHODID;
          break;
      case ACER_CAP_THREEG:
-         if (value > 1)
-             return AE_BAD_PARAMETER;
          method_id = ACER_WMID_SET_THREEG_METHODID;
          break;
      case ACER_CAP_MAILLED:
-         if (value > 1)
-             return AE_BAD_PARAMETER;
          if (quirks->mailled == 1) {
              param = value ? 0x92 : 0x93;
              i8042_lock_chip();
@@ -1707,54 +1679,36 @@ static struct quirk_entry quirk_acer_nitro = {
      return WMI_execute_u32(method_id, (u32)value, NULL);
  }
  
- static acpi_status wmid3_get_device_status(u32 *value, u16 device)
+ static acpi_status wmid3_read_devices(u16 mask, u16 *devices)
  {
-     struct wmid3_gds_return_value return_value;
-     acpi_status status;
-     union acpi_object *obj;
      struct wmid3_gds_get_input_param params = {
          .function_num = 0x1,
          .hotkey_number = commun_fn_key_number,
-         .devices = device,
+         .devices = mask,
      };
-     struct acpi_buffer input = {
-         sizeof(struct wmid3_gds_get_input_param),
-         &params
-     };
-     struct acpi_buffer output = { ACPI_ALLOCATE_BUFFER, NULL };
- 
-     status = wmi_evaluate_method(WMID_GUID3, 0, 0x2, &input, &output);
+     struct wmid3_gds_return_value reply;
+     acpi_status status;
+
+     status = acer_wmi_buffer(WMID_GUID3, 0x2, &params, sizeof(params),
+                              &reply, sizeof(reply));
      if (ACPI_FAILURE(status))
          return status;
- 
-     obj = output.pointer;
- 
-     if (!obj)
+     if (reply.error_code || reply.ec_return_value)
          return AE_ERROR;
-     else if (obj->type != ACPI_TYPE_BUFFER) {
-         kfree(obj);
-         return AE_ERROR;
-     }
-     if (obj->buffer.length != 8) {
-         pr_warn("Unknown buffer length %d\n", obj->buffer.length);
-         kfree(obj);
-         return AE_ERROR;
-     }
- 
-     return_value = *((struct wmid3_gds_return_value *)obj->buffer.pointer);
-     kfree(obj);
- 
-     if (return_value.error_code || return_value.ec_return_value)
-         pr_warn("Get 0x%x Device Status failed: 0x%x - 0x%x\n",
-             device,
-             return_value.error_code,
-             return_value.ec_return_value);
-     else
-         *value = !!(return_value.devices & device);
- 
+     *devices = reply.devices;
+     return AE_OK;
+ }
+
+ static acpi_status wmid3_get_device_status(u32 *value, u16 device)
+ {
+     u16 devices;
+     acpi_status status = wmid3_read_devices(device, &devices);
+
+     if (ACPI_SUCCESS(status))
+         *value = !!(devices & device);
      return status;
  }
- 
+
  static acpi_status wmid_v2_get_u32(u32 *value, u32 cap)
  {
      u16 device;
@@ -1775,93 +1729,38 @@ static struct quirk_entry quirk_acer_nitro = {
      return wmid3_get_device_status(value, device);
  }
  
+ /* Both WMID3 setters return just the four-byte status record. */
+ static acpi_status wmid3_write(void *params, size_t size)
+ {
+     struct func_return_value reply;
+     acpi_status status;
+
+     status = acer_wmi_buffer(WMID_GUID3, 0x1, params, size, &reply, sizeof(reply));
+     if (ACPI_FAILURE(status))
+         return status;
+     if (reply.error_code || reply.ec_return_value) {
+         pr_warn("WMID3 command failed: %#x, EC %#x\n",
+                 reply.error_code, reply.ec_return_value);
+         return AE_ERROR;
+     }
+     return AE_OK;
+ }
+
  static acpi_status wmid3_set_device_status(u32 value, u16 device)
  {
-     struct wmid3_gds_return_value return_value;
-     acpi_status status;
-     union acpi_object *obj;
-     u16 devices;
-     struct wmid3_gds_get_input_param get_params = {
-         .function_num = 0x1,
-         .hotkey_number = commun_fn_key_number,
-         .devices = commun_func_bitmap,
-     };
-     struct acpi_buffer get_input = {
-         sizeof(struct wmid3_gds_get_input_param),
-         &get_params
-     };
-     struct wmid3_gds_set_input_param set_params = {
+     struct wmid3_gds_set_input_param params = {
          .function_num = 0x2,
          .hotkey_number = commun_fn_key_number,
-         .devices = commun_func_bitmap,
      };
-     struct acpi_buffer set_input = {
-         sizeof(struct wmid3_gds_set_input_param),
-         &set_params
-     };
-     struct acpi_buffer output = { ACPI_ALLOCATE_BUFFER, NULL };
-     struct acpi_buffer output2 = { ACPI_ALLOCATE_BUFFER, NULL };
- 
-     status = wmi_evaluate_method(WMID_GUID3, 0, 0x2, &get_input, &output);
+     u16 devices;
+     acpi_status status = wmid3_read_devices(commun_func_bitmap, &devices);
+
      if (ACPI_FAILURE(status))
          return status;
- 
-     obj = output.pointer;
- 
-     if (!obj)
-         return AE_ERROR;
-     else if (obj->type != ACPI_TYPE_BUFFER) {
-         kfree(obj);
-         return AE_ERROR;
-     }
-     if (obj->buffer.length != 8) {
-         pr_warn("Unknown buffer length %d\n", obj->buffer.length);
-         kfree(obj);
-         return AE_ERROR;
-     }
- 
-     return_value = *((struct wmid3_gds_return_value *)obj->buffer.pointer);
-     kfree(obj);
- 
-     if (return_value.error_code || return_value.ec_return_value) {
-         pr_warn("Get Current Device Status failed: 0x%x - 0x%x\n",
-             return_value.error_code,
-             return_value.ec_return_value);
-         return status;
-     }
- 
-     devices = return_value.devices;
-     set_params.devices = (value) ? (devices | device) : (devices & ~device);
- 
-     status = wmi_evaluate_method(WMID_GUID3, 0, 0x1, &set_input, &output2);
-     if (ACPI_FAILURE(status))
-         return status;
- 
-     obj = output2.pointer;
- 
-     if (!obj)
-         return AE_ERROR;
-     else if (obj->type != ACPI_TYPE_BUFFER) {
-         kfree(obj);
-         return AE_ERROR;
-     }
-     if (obj->buffer.length != 4) {
-         pr_warn("Unknown buffer length %d\n", obj->buffer.length);
-         kfree(obj);
-         return AE_ERROR;
-     }
- 
-     return_value = *((struct wmid3_gds_return_value *)obj->buffer.pointer);
-     kfree(obj);
- 
-     if (return_value.error_code || return_value.ec_return_value)
-         pr_warn("Set Device Status failed: 0x%x - 0x%x\n",
-             return_value.error_code,
-             return_value.ec_return_value);
- 
-     return status;
+     params.devices = value ? (devices | device) : (devices & ~device);
+     return wmid3_write(&params, sizeof(params));
  }
- 
+
  static acpi_status wmid_v2_set_u32(u32 value, u32 cap)
  {
      u16 device;
@@ -1964,75 +1863,62 @@ static struct quirk_entry quirk_acer_nitro = {
   * WMID ApgeAction interface
   */
  
- static acpi_status
- WMI_apgeaction_execute_u64(u32 method_id, u64 in, u64 *out){
-     struct acpi_buffer input = { (acpi_size) sizeof(u64), (void *)(&in) };
-     struct acpi_buffer result = { ACPI_ALLOCATE_BUFFER, NULL };
-     union acpi_object *obj;
-     u64 tmp = 0;
-     acpi_status status;
-     status = wmi_evaluate_method(WMID_GUID3, 0, method_id, &input, &result);
- 
-     if (ACPI_FAILURE(status))
-         return status;
-     obj = (union acpi_object *) result.pointer;
- 
-     if (obj) {
-         if (obj->type == ACPI_TYPE_BUFFER) {
-             if (obj->buffer.length == sizeof(u32))
-                 tmp = *((u32 *) obj->buffer.pointer);
-             else if (obj->buffer.length == sizeof(u64))
-                 tmp = *((u64 *) obj->buffer.pointer);
-         } else if (obj->type == ACPI_TYPE_INTEGER) {
-             tmp = (u64) obj->integer.value;
-         }
-     }
- 
-     if (out)
-         *out = tmp;
- 
-     kfree(result.pointer);
- 
-     return status;
- }
- /*
-  * WMID Gaming interface
-  */
- 
- static acpi_status
- WMI_gaming_execute_u64(u32 method_id, u64 in, u64 *out)
+ /* Commands without output may return nothing. Never treat a missing
+  * query result as a successful read of zero. */
+ static acpi_status acer_decode_wmi_result(const union acpi_object *obj, u64 *out)
  {
-     struct acpi_buffer input = { (acpi_size) sizeof(u64), (void *)(&in) };
-     struct acpi_buffer result = { ACPI_ALLOCATE_BUFFER, NULL };
-     union acpi_object *obj;
-     u64 tmp = 0;
-     acpi_status status;
- 
-     status = wmi_evaluate_method(WMID_GUID4, 0, method_id, &input, &result);
- 
-     if (ACPI_FAILURE(status))
-         return status;
-     obj = (union acpi_object *) result.pointer;
- 
-     if (obj) {
-         if (obj->type == ACPI_TYPE_BUFFER) {
-             if (obj->buffer.length == sizeof(u32))
-                 tmp = *((u32 *) obj->buffer.pointer);
-             else if (obj->buffer.length == sizeof(u64))
-                 tmp = *((u64 *) obj->buffer.pointer);
-         } else if (obj->type == ACPI_TYPE_INTEGER) {
-             tmp = (u64) obj->integer.value;
-         }
+     if (!obj)
+         return AE_ERROR;
+     if (obj->type == ACPI_TYPE_INTEGER) {
+         *out = obj->integer.value;
+         return AE_OK;
      }
- 
-     if (out)
-         *out = tmp;
- 
+     if (obj->type != ACPI_TYPE_BUFFER || !obj->buffer.pointer)
+         return AE_ERROR;
+     if (obj->buffer.length == sizeof(u32))
+         *out = get_unaligned_le32(obj->buffer.pointer);
+     else if (obj->buffer.length == sizeof(u64))
+         *out = get_unaligned_le64(obj->buffer.pointer);
+     else
+         return AE_ERROR;
+     return AE_OK;
+ }
+
+ static acpi_status acer_wmi_execute_u64(const char *guid, u32 method, u64 in, u64 *out)
+ {
+     struct acpi_buffer input = { sizeof(in), &in };
+     struct acpi_buffer result = { ACPI_ALLOCATE_BUFFER, NULL };
+     acpi_status status;
+
+     status = wmi_evaluate_method(guid, 0, method, &input, &result);
+     if (ACPI_SUCCESS(status) && out)
+         status = acer_decode_wmi_result(result.pointer, out);
      kfree(result.pointer);
- 
      return status;
  }
- 
+
+ static acpi_status WMI_apgeaction_execute_u64(u32 method, u64 in, u64 *out)
+ {
+     return acer_wmi_execute_u64(WMID_GUID3, method, in, out);
+ }
+
+ static acpi_status WMI_gaming_execute_u64(u32 method, u64 in, u64 *out)
+ {
+     return acer_wmi_execute_u64(WMID_GUID4, method, in, out);
+ }
+
+ /* These sysfs switches have no required return payload. */
+ static int acer_write_switch(const char *guid, u32 method, u64 input)
+ {
+     acpi_status status = acer_wmi_execute_u64(guid, method, input, NULL);
+
+     if (ACPI_FAILURE(status)) {
+         pr_err("WMI switch %#x failed: %s\n", method, acpi_format_exception(status));
+         return -EIO;
+     }
+     return 0;
+ }
+
  static int WMI_gaming_execute_u32_u64(u32 method_id, u32 in, u64 *out)
  {
      struct acpi_buffer result = { ACPI_ALLOCATE_BUFFER, NULL };
@@ -2049,13 +1935,15 @@ static struct quirk_entry quirk_acer_nitro = {
          return -EIO;
  
      obj = result.pointer;
-     if (obj && out) {
+     if (!obj || !out) {
+         ret = -ENOMSG;
+     } else {
          switch (obj->type) {
          case ACPI_TYPE_INTEGER:
              *out = obj->integer.value;
              break;
          case ACPI_TYPE_BUFFER:
-             if (obj->buffer.length < sizeof(*out))
+             if (!obj->buffer.pointer || obj->buffer.length < sizeof(*out))
                  ret = -ENOMSG;
              else
                  *out = get_unaligned_le64(obj->buffer.pointer);
@@ -2966,8 +2854,6 @@ static struct quirk_entry quirk_acer_nitro = {
                  }
              }
 
-             if (platform_profile_device)
-                 platform_profile_notify(platform_profile_device);
 
              return 0;
          }
@@ -3033,7 +2919,6 @@ static struct quirk_entry quirk_acer_nitro = {
          if (tp != acer_predator_v4_max_perf)
              last_non_turbo_profile = tp;
  
-         platform_profile_notify(platform_profile_device);
      }
  
      return 0;
@@ -3245,6 +3130,7 @@ static struct quirk_entry quirk_acer_nitro = {
  
  static void acer_rfkill_exit(void)
  {
+     rfkill_inited = false;
      if ((ec_raw_mode || !wmi_has_guid(ACERWMID_EVENT_GUID)) &&
          has_cap(ACER_CAP_WIRELESS | ACER_CAP_BLUETOOTH | ACER_CAP_THREEG))
          cancel_delayed_work_sync(&acer_rfkill_work);
@@ -3265,21 +3151,36 @@ static struct quirk_entry quirk_acer_nitro = {
      }
  }
  
-static void acer_wmi_notify(union acpi_object *obj, void *context)
+ /* The WMI handler is registered before probe and survives failed binds.
+  * Wait for in-flight notifications before releasing any platform devices. */
+ static DEFINE_MUTEX(acer_event_lock);
+ static bool acer_events_enabled;
+
+ static void acer_enable_events(bool enable)
+ {
+     guard(mutex)(&acer_event_lock);
+     acer_events_enabled = enable;
+ }
+
+ static void acer_wmi_notify(union acpi_object *obj, void *context)
  {
      struct event_return_value return_value;
      u16 device_state;
      const struct key_entry *key;
      u32 scancode;
  
+     guard(mutex)(&acer_event_lock);
+     if (!acer_events_enabled)
+         return;
+
      if (!obj)
          return;
      if (obj->type != ACPI_TYPE_BUFFER) {
          pr_warn("Unknown response received %d\n", obj->type);
          return;
      }
-     if (obj->buffer.length != 8) {
-         pr_warn("Unknown buffer length %d\n", obj->buffer.length);
+     if (!obj->buffer.pointer || obj->buffer.length != sizeof(return_value)) {
+         pr_warn("Invalid hotkey event buffer\n");
          return;
      }
  
@@ -3300,6 +3201,8 @@ static void acer_wmi_notify(union acpi_object *obj, void *context)
              switch (key->keycode) {
              case KEY_WLAN:
              case KEY_BLUETOOTH:
+                 if (!rfkill_inited)
+                     break;
                  if (has_cap(ACER_CAP_WIRELESS))
                      rfkill_set_sw_state(wireless_rfkill,
                          !(device_state & ACER_WMID3_GDS_WIRELESS));
@@ -3325,8 +3228,9 @@ static void acer_wmi_notify(union acpi_object *obj, void *context)
         pr_info("pressed turbo button - %d\n", return_value.key_num);
          if (return_value.key_num == 0x4  && !has_cap(ACER_CAP_NITRO_SENSE_V4))
              acer_toggle_turbo();
-         if ((return_value.key_num == 0x5 || (return_value.key_num == 0x4 && has_cap(ACER_CAP_NITRO_SENSE_V4))) && has_cap(ACER_CAP_PLATFORM_PROFILE))
-             acer_thermal_profile_change();
+         if ((return_value.key_num == 0x5 || (return_value.key_num == 0x4 && has_cap(ACER_CAP_NITRO_SENSE_V4))) &&
+             platform_profile_support && !acer_thermal_profile_change())
+             platform_profile_notify(platform_profile_device);
          break;
      case WMID_AC_EVENT:
          if(has_cap(ACER_CAP_PREDATOR_SENSE) || has_cap(ACER_CAP_NITRO_SENSE_V4)){
@@ -3361,108 +3265,19 @@ static void acer_wmi_notify(union acpi_object *obj, void *context)
      }
  }
 
-static acpi_status __init
- wmid3_set_function_mode(struct func_input_params *params,
-             struct func_return_value *return_value)
+static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
  {
-     acpi_status status;
-     union acpi_object *obj;
- 
-     struct acpi_buffer input = { sizeof(struct func_input_params), params };
-     struct acpi_buffer output = { ACPI_ALLOCATE_BUFFER, NULL };
- 
-     status = wmi_evaluate_method(WMID_GUID3, 0, 0x1, &input, &output);
-     if (ACPI_FAILURE(status))
-         return status;
- 
-     obj = output.pointer;
- 
-     if (!obj)
-         return AE_ERROR;
-     else if (obj->type != ACPI_TYPE_BUFFER) {
-         kfree(obj);
-         return AE_ERROR;
-     }
-     if (obj->buffer.length != 4) {
-         pr_warn("Unknown buffer length %d\n", obj->buffer.length);
-         kfree(obj);
-         return AE_ERROR;
-     }
- 
-     *return_value = *((struct func_return_value *)obj->buffer.pointer);
-     kfree(obj);
- 
-     return status;
- }
- 
- static int __init acer_wmi_enable_ec_raw(void)
- {
-     struct func_return_value return_value;
-     acpi_status status;
      struct func_input_params params = {
          .function_num = 0x1,
          .commun_devices = 0xFFFF,
          .devices = 0xFFFF,
-         .app_status = 0x00,		/* Launch Manager Deactive */
-         .app_mask = 0x01,
+         .app_status = app_status,
+         .app_mask = app_mask,
      };
- 
-     status = wmid3_set_function_mode(&params, &return_value);
- 
-     if (return_value.error_code || return_value.ec_return_value)
-         pr_warn("Enabling EC raw mode failed: 0x%x - 0x%x\n",
-             return_value.error_code,
-             return_value.ec_return_value);
-     else
-         pr_info("Enabled EC raw mode\n");
- 
-     return status;
+
+     return wmid3_write(&params, sizeof(params));
  }
- 
- static int __init acer_wmi_enable_lm(void)
- {
-     struct func_return_value return_value;
-     acpi_status status;
-     struct func_input_params params = {
-         .function_num = 0x1,
-         .commun_devices = 0xFFFF,
-         .devices = 0xFFFF,
-         .app_status = 0x01,            /* Launch Manager Active */
-         .app_mask = 0x01,
-     };
- 
-     status = wmid3_set_function_mode(&params, &return_value);
- 
-     if (return_value.error_code || return_value.ec_return_value)
-         pr_warn("Enabling Launch Manager failed: 0x%x - 0x%x\n",
-             return_value.error_code,
-             return_value.ec_return_value);
- 
-     return status;
- }
- 
- static int __init acer_wmi_enable_rf_button(void)
- {
-     struct func_return_value return_value;
-     acpi_status status;
-     struct func_input_params params = {
-         .function_num = 0x1,
-         .commun_devices = 0xFFFF,
-         .devices = 0xFFFF,
-         .app_status = 0x10,            /* RF Button Active */
-         .app_mask = 0x10,
-     };
- 
-     status = wmid3_set_function_mode(&params, &return_value);
- 
-     if (return_value.error_code || return_value.ec_return_value)
-         pr_warn("Enabling RF Button failed: 0x%x - 0x%x\n",
-             return_value.error_code,
-             return_value.ec_return_value);
- 
-     return status;
- }
- 
+
  static int __init acer_wmi_accel_setup(void)
  {
      struct acpi_device *adev;
@@ -3497,6 +3312,7 @@ static acpi_status __init
  
  err_free_dev:
      input_free_device(acer_wmi_accel_dev);
+     acer_wmi_accel_dev = NULL;
      return err;
  }
  
@@ -3597,20 +3413,16 @@ static acpi_status __init
  }
  
  static ssize_t predator_usb_charging_store(struct device *dev, struct device_attribute *attr,const char *buf, size_t count){
-     acpi_status status;
-     u64 result;
+     int err;
      u8 val;
        if (sscanf(buf, "%hhd", &val) != 1)
          return -EINVAL;
        if ((val != 0) && (val != 10) && (val != 20) && (val != 30))
          return -EINVAL;
-     pr_info("usb charging set value: %d\n",val);
-     status = WMI_apgeaction_execute_u64(ACER_WMID_SET_FUNCTION,val == 0 ? 663300 : val == 10 ? 659204 : val == 20 ? 1314564 : val == 30 ? 1969924 : 663300, &result); //if unkown value then turn it off.
-     if(ACPI_FAILURE(status)){
-         pr_err("Error setting usb charging status: %s\n",acpi_format_exception(status));
-         return -ENODEV;
-     }
-     pr_info("usb charging set status: %llu\n",result);
+     err = acer_write_switch(WMID_GUID3, ACER_WMID_SET_FUNCTION,
+                             val == 10 ? 659204 : val == 20 ? 1314564 : val == 30 ? 1969924 : 663300);
+     if (err)
+         return err;
      return count;
  }
  
@@ -3640,13 +3452,13 @@ static acpi_status __init
  struct set_battery_health_control_output {
      u8 uReturn;
      u8 uReservedOut;
+     u8 padding[2];
  } __packed;
  
  
  static acpi_status battery_health_query(int mode, int *enabled){
      pr_info("battery health query: %d\n",mode);
      acpi_status status;
-     union acpi_object *obj;
      struct get_battery_health_control_status_input params = {
          .uBatteryNo = 0x1,
          .uFunctionQuery = 0x1,
@@ -3654,27 +3466,10 @@ static acpi_status __init
      };
     struct get_battery_health_control_status_output ret;
  
-     struct acpi_buffer input = {
-         sizeof(struct get_battery_health_control_status_input), &params
-     };
- 
-     struct acpi_buffer output = { ACPI_ALLOCATE_BUFFER, NULL };
- 
-     status = wmi_evaluate_method(WMID_GUID5, 0, ACER_WMID_GET_BATTERY_HEALTH_CONTROL_STATUS_METHODID, &input, &output);
+     status = acer_wmi_buffer(WMID_GUID5, ACER_WMID_GET_BATTERY_HEALTH_CONTROL_STATUS_METHODID,
+                              &params, sizeof(params), &ret, sizeof(ret));
      if (ACPI_FAILURE(status))
          return status;
-     
-     obj = output.pointer;
- 
-       if (!obj || obj->type != ACPI_TYPE_BUFFER || obj->buffer.length != 8) {
-         pr_err("Unexpected output format getting battery health status, buffer "
-                "length:%d\n",
-                obj->buffer.length);
-         goto failed;
-       }
-     
-       ret = *((struct get_battery_health_control_status_output *)obj->buffer.pointer);
-     
      pr_info("battery_health_query result: uFunctionList=%d, uReturn=[%d,%d], uFunctionStatus=[%d,%d,%d,%d,%d]\n",
              ret.uFunctionList, ret.uReturn[0], ret.uReturn[1], 
              ret.uFunctionStatus[0], ret.uFunctionStatus[1], ret.uFunctionStatus[2], 
@@ -3685,15 +3480,9 @@ static acpi_status __init
      } else if(mode == CALIBRATION_MODE){
          *enabled = ret.uFunctionStatus[1];
      } else {
-         goto failed;
+         return AE_BAD_PARAMETER;
      }
- 
-     kfree(obj);
      return AE_OK;
- 
-     failed:
-           kfree(obj);
-           return AE_ERROR;
  }
  
  static acpi_status battery_health_set(u8 function, u8 function_status){
@@ -3701,7 +3490,6 @@ static acpi_status __init
      pr_info("battery_health_set: %d | %d\n",function,function_status);
      
      acpi_status status;
-     union acpi_object *obj;
      struct set_battery_health_control_input params = {
          .uBatteryNo = 0x1,
          .uFunctionMask = function,
@@ -3710,39 +3498,16 @@ static acpi_status __init
      };
      struct set_battery_health_control_output  ret;
  
-     struct acpi_buffer input = {
-         sizeof(struct set_battery_health_control_input), &params
-     };
- 
-     struct acpi_buffer output = { ACPI_ALLOCATE_BUFFER, NULL };
- 
-     status = wmi_evaluate_method(WMID_GUID5, 0, ACER_WMID_SET_BATTERY_HEALTH_CONTROL_METHODID, &input, &output);
+     status = acer_wmi_buffer(WMID_GUID5, ACER_WMID_SET_BATTERY_HEALTH_CONTROL_METHODID,
+                              &params, sizeof(params), &ret, sizeof(ret));
      if (ACPI_FAILURE(status))
          return status;
-     
-     obj = output.pointer;
- 
-       if (!obj || obj->type != ACPI_TYPE_BUFFER || obj->buffer.length != 4) {
-         pr_err("Unexpected output format getting battery health status, buffer "
-                "length:%d\n",
-                obj->buffer.length);
-         goto failed;
-       }
-     
-       ret = *((struct set_battery_health_control_output  *)obj->buffer.pointer);
-     
      pr_info("battery_health_set result: uReturn=%d, uReservedOut=%d\n", ret.uReturn, ret.uReservedOut);
      if(ret.uReturn != 0 || ret.uReservedOut != 0){
          pr_warn("Battery health set returned non-zero values: uReturn=%d, uReservedOut=%d\n", ret.uReturn, ret.uReservedOut);
          /* Don't fail immediately - some models might return non-zero success codes */
      }
- 
-     kfree(obj);
      return AE_OK;
- 
-     failed:
-           kfree(obj);
-           return AE_ERROR;
  }
  
  
@@ -3830,84 +3595,47 @@ static acpi_status __init
  static u64 fan_val_calc(int percentage, int fan_index) {
      return (((percentage * 25600) / 100) & 0xFF00) + fan_index;
  }
+
+ static acpi_status acer_fan_command(u32 method, u64 value)
+ {
+     acpi_status status = WMI_gaming_execute_u64(method, value, NULL);
+
+     if (ACPI_FAILURE(status))
+         pr_err("Fan command %#x failed: %s\n", method, acpi_format_exception(status));
+     return status;
+ }
+
  static acpi_status acer_set_fan_speed(int t_cpu_fan_speed, int t_gpu_fan_speed){
      
      acpi_status status;
  
      if (t_cpu_fan_speed == 100 && t_gpu_fan_speed == 100) {
-         pr_info("MAX FAN MODE!\n");
-         status = WMI_gaming_execute_u64(ACER_WMID_SET_GAMING_FAN_BEHAVIOR_METHODID, 0x820009, NULL);
-         if(ACPI_FAILURE(status)){
-             pr_err("Error setting fan speed status: %s\n",acpi_format_exception(status));
-             return AE_ERROR;
-         }
-     } else if (t_cpu_fan_speed == 0 && t_gpu_fan_speed == 0) {
-         pr_info("AUTO FAN MODE!\n");
-         status = WMI_gaming_execute_u64(ACER_WMID_SET_GAMING_FAN_BEHAVIOR_METHODID, 0x410009, NULL);
-         if(ACPI_FAILURE(status)){
-             pr_err("Error setting fan speed status: %s\n",acpi_format_exception(status));
-             return AE_ERROR;
-         }
+         status = acer_fan_command(ACER_WMID_SET_GAMING_FAN_BEHAVIOR_METHODID, 0x820009);
+     } else if (!t_cpu_fan_speed && !t_gpu_fan_speed) {
+         status = acer_fan_command(ACER_WMID_SET_GAMING_FAN_BEHAVIOR_METHODID, 0x410009);
      } else if (t_cpu_fan_speed <= 100 && t_gpu_fan_speed <= 100) {
-         if (t_cpu_fan_speed == 0) {
-             pr_info("CUSTOM FAN MODE (GPU)\n");
-             status = WMI_gaming_execute_u64(ACER_WMID_SET_GAMING_FAN_BEHAVIOR_METHODID, 0x10001, NULL);
-             if(ACPI_FAILURE(status)){
-                 pr_err("Error setting fan speed status: %s\n",acpi_format_exception(status));
-                 return AE_ERROR;
-             }
-             status = WMI_gaming_execute_u64(ACER_WMID_SET_GAMING_FAN_BEHAVIOR_METHODID, 0xC00008, NULL);
-             if(ACPI_FAILURE(status)){
-                 pr_err("Error setting fan speed status: %s\n",acpi_format_exception(status));
-                 return AE_ERROR;
-             }
-             status = WMI_gaming_execute_u64(ACER_WMID_SET_GAMING_FAN_SPEED_METHODID, fan_val_calc(t_gpu_fan_speed,4), NULL);
-             if(ACPI_FAILURE(status)){
-                 pr_err("Error setting fan speed status: %s\n",acpi_format_exception(status));
-                 return AE_ERROR;
-             }
-         } else if (t_gpu_fan_speed == 0) {
-             pr_info("CUSTOM FAN MODE (CPU)\n");
-             status = WMI_gaming_execute_u64(ACER_WMID_SET_GAMING_FAN_BEHAVIOR_METHODID, 0x400008, NULL);
-             if(ACPI_FAILURE(status)){
-                 pr_err("Error setting fan speed status: %s\n",acpi_format_exception(status));
-                 return AE_ERROR;
-             }
-             status = WMI_gaming_execute_u64(ACER_WMID_SET_GAMING_FAN_BEHAVIOR_METHODID, 0x30001, NULL);
-             if(ACPI_FAILURE(status)){
-                 pr_err("Error setting fan speed status: %s\n",acpi_format_exception(status));
-                 return AE_ERROR;
-             }
-             status = WMI_gaming_execute_u64(ACER_WMID_SET_GAMING_FAN_SPEED_METHODID, fan_val_calc(t_cpu_fan_speed,1), NULL);
-             if(ACPI_FAILURE(status)){
-                 pr_err("Error setting fan speed status: %s\n",acpi_format_exception(status));
-                 return AE_ERROR;
-             }
-         } else {
-             pr_info("CUSTOM FAN MODE (MIXED)!\n");
-             //set gaming behvaiour mode to custom
-             status = WMI_gaming_execute_u64(ACER_WMID_SET_GAMING_FAN_BEHAVIOR_METHODID, 0xC30009, NULL);
-             if(ACPI_FAILURE(status)){
-                 pr_err("Error setting fan speed status: %s\n",acpi_format_exception(status));
-                 return AE_ERROR;
-             }
-             //set cpu fan speed
-             status = WMI_gaming_execute_u64(ACER_WMID_SET_GAMING_FAN_SPEED_METHODID, fan_val_calc(t_cpu_fan_speed,1), NULL);
-             if(ACPI_FAILURE(status)){
-                 pr_err("Error setting fan speed status: %s\n",acpi_format_exception(status));
-                 return AE_ERROR;
-             }
-             //set gpu fan speed
-             status = WMI_gaming_execute_u64(ACER_WMID_SET_GAMING_FAN_SPEED_METHODID, fan_val_calc(t_gpu_fan_speed,4), NULL);
-             if(ACPI_FAILURE(status)){
-                 pr_err("Error setting fan speed status: %s\n",acpi_format_exception(status));
-                 return AE_ERROR;
-             }
+         /* A single manual fan requires putting the other fan in auto first. */
+         if (!t_cpu_fan_speed || !t_gpu_fan_speed) {
+             status = acer_fan_command(ACER_WMID_SET_GAMING_FAN_BEHAVIOR_METHODID,
+                                       t_cpu_fan_speed ? 0x400008 : 0x10001);
+             if (ACPI_FAILURE(status))
+                 return status;
          }
+         status = acer_fan_command(ACER_WMID_SET_GAMING_FAN_BEHAVIOR_METHODID,
+                                   !t_cpu_fan_speed ? 0xC00008 :
+                                   !t_gpu_fan_speed ? 0x30001 : 0xC30009);
+         if (ACPI_SUCCESS(status) && t_cpu_fan_speed)
+             status = acer_fan_command(ACER_WMID_SET_GAMING_FAN_SPEED_METHODID,
+                                       fan_val_calc(t_cpu_fan_speed, 1));
+         if (ACPI_SUCCESS(status) && t_gpu_fan_speed)
+             status = acer_fan_command(ACER_WMID_SET_GAMING_FAN_SPEED_METHODID,
+                                       fan_val_calc(t_gpu_fan_speed, 4));
      } else {
-         return AE_ERROR;
+         return AE_BAD_PARAMETER;
      }
- 
+     if (ACPI_FAILURE(status))
+         return status;
+
      cpu_fan_speed = t_cpu_fan_speed;
      gpu_fan_speed = t_gpu_fan_speed;
      pr_info("Fan speeds updated: CPU=%d, GPU=%d\n", cpu_fan_speed, gpu_fan_speed);
@@ -4162,20 +3890,16 @@ static acpi_status __init
  }
  
  static ssize_t predator_lcd_override_store(struct device *dev, struct device_attribute *attr,const char *buf, size_t count){
-     acpi_status status;
-     u64 result;
+     int err;
      u8 val;
        if (sscanf(buf, "%hhd", &val) != 1)
          return -EINVAL;
        if ((val != 0) && (val != 1))
          return -EINVAL;
-     pr_info("lcd_override set value: %d\n",val);
-     status = WMI_gaming_execute_u64(ACER_WMID_SET_GAMING_PROFILE_METHODID,val == 1 ? 0x1000000000010 : 0x10, &result);
-     if(ACPI_FAILURE(status)){
-         pr_err("Error setting lcd override status: %s\n",acpi_format_exception(status));
-         return -ENODEV;
-     }
-     pr_info("lcd override set status: %llu\n",result);
+     err = acer_write_switch(WMID_GUID4, ACER_WMID_SET_GAMING_PROFILE_METHODID,
+                             val ? 0x1000000000010 : 0x10);
+     if (err)
+         return err;
      return count;
  }
  
@@ -4204,21 +3928,16 @@ static acpi_status __init
  }
  
  static ssize_t predator_backlight_timeout_store(struct device *dev, struct device_attribute *attr,const char *buf, size_t count){
-     acpi_status status;
-     u64 result;
+     int err;
      u8 val;
        if (sscanf(buf, "%hhd", &val) != 1)
          return -EINVAL;
        if ((val != 0) && (val != 1))
          return -EINVAL;
-     pr_info("backlight_timeout set value: %d\n",val);
-     status = WMI_apgeaction_execute_u64(ACER_WMID_SET_FUNCTION,val == 1 ? 0x1E0000088402 : 0x88402, &result);
-     if(ACPI_FAILURE(status)){
-         pr_err("Error setting backlight_timeout status: %s\n",acpi_format_exception(status));
-         return -ENODEV;
-     }
-     pr_info("backlight_timeout set status: %llu\n",result);
-     
+     err = acer_write_switch(WMID_GUID3, ACER_WMID_SET_FUNCTION,
+                             val ? 0x1E0000088402 : 0x88402);
+     if (err)
+         return err;
      /* For PH315-52, track state since return values are non-standard */
      if (quirks->predator_legacy) {
          ph315_52_backlight_timeout_state = val;
@@ -4243,20 +3962,16 @@ static acpi_status __init
  }
  
  static ssize_t predator_boot_animation_sound_store(struct device *dev, struct device_attribute *attr,const char *buf, size_t count){
-     acpi_status status;
-     u64 result;
+     int err;
      u8 val;
        if (sscanf(buf, "%hhd", &val) != 1)
          return -EINVAL;
        if ((val != 0) && (val != 1))
          return -EINVAL;
-     pr_info("boot_animation_sound set value: %d\n",val);
-     status = WMI_gaming_execute_u64(ACER_WMID_SET_GAMING_MISC_SETTING_METHODID,val == 1 ? 0x106 : 0x6, &result);
-     if(ACPI_FAILURE(status)){
-         pr_err("Error setting boot_animation_sound status: %s\n",acpi_format_exception(status));
-         return -ENODEV;
-     }
-     pr_info("boot_animation_sound set status: %llu\n",result);
+     err = acer_write_switch(WMID_GUID4, ACER_WMID_SET_GAMING_MISC_SETTING_METHODID,
+                             val ? 0x106 : 0x6);
+     if (err)
+         return err;
      return count;
  }
  
@@ -4500,15 +4215,9 @@ static acpi_status __init
 
      obj = (union acpi_object *) output.pointer;
 
-     if (obj) {
-         if (obj->type == ACPI_TYPE_BUFFER) {
-             if (obj->buffer.length == sizeof(u32))
-                 resp = *((u32 *) obj->buffer.pointer);
-             else if (obj->buffer.length == sizeof(u64))
-                 resp = *((u64 *) obj->buffer.pointer);
-         } else if (obj->type == ACPI_TYPE_INTEGER) {
-             resp = (u64) obj->integer.value;
-         }
+     if (obj && ACPI_FAILURE(acer_decode_wmi_result(obj, &resp))) {
+         kfree(obj);
+         return AE_ERROR;
      }
 
      if(resp != 0){
@@ -4560,37 +4269,14 @@ static void gaming_kb_arm_zones(void)
         pr_err("Error enabling four-zone keyboard LEDs: %s\n", acpi_format_exception(status));
 }
 
-static acpi_status get_kb_status(struct get_four_zoned_kb_output *out){
+static acpi_status get_kb_status(struct get_four_zoned_kb_output *out)
+ {
      u64 in = 1;
-     acpi_status status;
-     union acpi_object *obj;
-     struct acpi_buffer output = { ACPI_ALLOCATE_BUFFER, NULL };
-     struct acpi_buffer input = { (acpi_size) sizeof(u64), (void *)(&in) };
- 
-     status = wmi_evaluate_method(WMID_GUID4, 0, ACER_WMID_GET_GAMING_KB_BACKLIGHT_METHODID, &input, &output);
-     if (ACPI_FAILURE(status))
-         return status;
-     
-     obj = output.pointer;
- 
-       if (!obj || obj->type != ACPI_TYPE_BUFFER || obj->buffer.length != 16) {
-         pr_err("Unexpected output format getting kb zone status, buffer "
-                "length:%d\n",
-                obj->buffer.length);
-         goto failed;
-       }
- 
-       *out = *((struct get_four_zoned_kb_output  *)obj->buffer.pointer);
- 
-     kfree(obj);
-     return AE_OK;
- 
-     failed:
-           kfree(obj);
-           return AE_ERROR;
+
+     return acer_wmi_buffer(WMID_GUID4, ACER_WMID_GET_GAMING_KB_BACKLIGHT_METHODID,
+                            &in, sizeof(in), out, sizeof(*out));
  }
- 
- 
+
  /* KB Backlight State  */;
  
  struct per_zone_color {
@@ -5139,6 +4825,7 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out){
              goto error_hwmon;
      }
  
+     acer_enable_events(true);
      return 0;
  
  error_hwmon:
@@ -5165,6 +4852,8 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out){
  
  static void acer_platform_remove(struct platform_device *device)
  {
+     acer_enable_events(false);
+     platform_profile_support = false;
      if (has_cap(ACER_CAP_MAILLED))
          acer_led_exit();
      if (has_cap(ACER_CAP_BRIGHTNESS))
@@ -5467,9 +5156,11 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out){
      int ret;
  
      ret = WMID_gaming_get_sys_info(ACER_WMID_CMD_GET_PREDATOR_V4_SUPPORTED_SENSORS, &result);
-    if (ret < 0)
-       return ret;
- 
+     if (ret < 0) {
+         dev_warn(dev, "Sensor discovery failed (%d), skipping hwmon\n", ret);
+         return 0;
+     }
+
      /* Return early if no sensors are available */
     supported_sensors = FIELD_GET(ACER_PREDATOR_V4_SUPPORTED_SENSORS_BIT_MASK, result);
     if (!supported_sensors)
@@ -5575,15 +5266,15 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out){
  
      if (wmi_has_guid(WMID_GUID3) &&
          (interface->capability & ACER_CAP_SET_FUNCTION_MODE)) {
-         if (ACPI_FAILURE(acer_wmi_enable_rf_button()))
+         if (ACPI_FAILURE(wmid3_set_function_mode(0x10, 0x10)))
              pr_warn("Cannot enable RF Button Driver\n");
  
          if (ec_raw_mode) {
-             if (ACPI_FAILURE(acer_wmi_enable_ec_raw())) {
+             if (ACPI_FAILURE(wmid3_set_function_mode(0x00, 0x01))) {
                  pr_err("Cannot enable EC raw mode\n");
                  return -ENODEV;
              }
-         } else if (ACPI_FAILURE(acer_wmi_enable_lm())) {
+         } else if (ACPI_FAILURE(wmid3_set_function_mode(0x01, 0x01))) {
              pr_err("Cannot enable Launch Manager mode\n");
              return -ENODEV;
          }
