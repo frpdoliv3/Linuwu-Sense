@@ -57,7 +57,7 @@ sudo make install
 1. Blacklist the in-kernel `acer_wmi` module (which otherwise conflicts with this driver).
 2. Register `linuwu_sense` with **DKMS** and build/install it for your running kernel.
 3. Load the module and configure it to auto-load on every boot.
-4. Set up a `linuwu_sense` group and sysfs permissions so you don't need `sudo` for everyday use.
+4. Retain the driver's default sysfs permissions.
 
 Because the module is registered with DKMS, it is **automatically rebuilt whenever your kernel is upgraded** — you do not need to re-run `make install` after every kernel update. Verify at any time with:
 ```bash
