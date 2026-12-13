@@ -57,7 +57,49 @@ for package in "${packages[@]}"; do
         fail "Unregistered source at $dest. Inspect and move it aside before installing."
     fi
 done
+
+# DKMS marks installed builds with kernel-<release>-<arch> links. Reading
+# these avoids executing old dkms.conf files or installing build-only trees.
+modules=/lib/modules
+declare -A installed=()
+if [[ $1 != remove ]]; then
+    for package in "${registered[@]}"; do
+        for active in "$database/${package%/*}"/kernel-*; do
+            [[ -L $active ]] || continue
+            target=$(readlink -m "$active")
+            [[ $target == "$database/$package/"* ]] || continue
+            release=${target%/*}
+            release=${release##*/}
+            arch=${target##*/}
+            [[ $release =~ ^[[:alnum:]][[:alnum:].+_~-]*$ &&
+               $target == "$database/$package/$release/$arch" &&
+               $active == "$database/${package%/*}/kernel-$release-$arch" ]] ||
+                fail "Unexpected DKMS installation link at $active"
+            installed[$release]=1
+        done
+    done
+    missing=0
+    for release in "${!installed[@]}"; do
+        if [[ ! -f $modules/$release/build/Makefile ]]; then
+            echo "Missing kernel headers for $release. Install matching headers and retry with sudo make install." >&2
+            missing=1
+        fi
+    done
+    (( ! missing )) || fail "No DKMS registrations were removed."
+fi
 [[ $1 != check ]] || exit 0
+
+restore_kernels() {
+    local release failed=0
+    for release in "${!installed[@]}"; do
+        if ! dkms build -m "${current%/*}" -v "$version" -k "$release" ||
+           ! dkms install -m "${current%/*}" -v "$version" -k "$release"; then
+            echo "Could not restore $release. Retry with sudo dkms install -m ${current%/*} -v $version -k $release" >&2
+            failed=1
+        fi
+    done
+    return "$failed"
+}
 
 cleanup_stage() {
     local status=$? tmp=$1 dest=$2 staged=$3 link=$database/$current/source
@@ -114,8 +156,12 @@ stage_source() (
     fi
     mv -T -- "$tmp/new" "$dest"
     if [[ ${2:-} == add ]]; then
+        for release in "${!installed[@]}"; do
+            echo "Will reinstall $current for $release after DKMS registration."
+        done
         retire_registered add
         dkms add -m "${current%/*}" -v "$version"
+        restore_kernels
     fi
 )
 

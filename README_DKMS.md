@@ -34,7 +34,7 @@ chmod u+x setup.sh
 The script will guide you through the installation process and provide options for:
 - Installing the DKMS drivers (it will remove legacy driver first if installed)
 - Uninstalling existing drivers
-- Reinstalling/updating drivers (_use this for driver updates, it will remove the current driver first_)
+- Reinstalling or updating drivers while preserving installed kernel releases
 - Checking service status
 
 ### Method 2: Manual Installation
@@ -139,13 +139,15 @@ If you encounter issues:
 4. Check DKMS modules status with `dkms status`
 5. Check the service logs: `journalctl -u linuwu_sense.service`
 
-## Note about extra kernels installed
+## Multiple kernels
 
-If there are other kernels installed, you may need to install the driver for those kernels manually:
+During an upgrade, `make dkms-add` checks the headers for every kernel with an installed Linuwu Sense module before removing any registration. If headers are missing, install the matching headers and retry. The installer rebuilds each previously installed release and reports a recovery command for any failed build. Only the running kernel gets a live driver reload.
+
+For a kernel that did not have this driver installed, replace `<kernel_version>` with its release and run the following command.
+
 ```bash
 sudo dkms install linuwu_sense/1.0 -k <kernel_version>
 ```
-Or wait for a new system update to the kernels, it should trigger the installation of all DKMS modules automatically.
 
 ***
 For more information about DKMS, refer to [dkms(8)](https://linux.die.net/man/8/dkms).
