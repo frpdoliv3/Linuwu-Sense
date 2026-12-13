@@ -308,6 +308,11 @@ show_service_status() {
 }
 
 perform_install() {
+  if [[ ! -x /usr/bin/python3 ]]; then
+    echo "Python 3 is required for state persistence."
+    return 1
+  fi
+
   local skip_drivers=$1
   local is_update=$2
   local result=1
@@ -363,11 +368,6 @@ check_system() {
   if ! is_command_available systemctl; then
     echo -e "${RED}Error: systemd is required but not found on this system.${NC}"
     pause
-    exit 1
-  fi
-
-  if [[ ! -x /usr/bin/python3 ]]; then
-    echo "Python 3 is required for state persistence."
     exit 1
   fi
 

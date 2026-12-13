@@ -1256,6 +1256,8 @@ static struct quirk_entry quirk_acer_nitro = {
  
  static struct device *platform_profile_device;
  static bool platform_profile_support;
+ static DEFINE_MUTEX(power_state_lock);
+ static u8 supported_profile_mask;
  
  /*
   * The profile used before turbo mode. This variable is needed for
@@ -1447,6 +1449,28 @@ static struct quirk_entry quirk_acer_nitro = {
      return wmab_execute(&args, NULL);
  }
  
+ /* Validate the wire size before copying a fixed-format firmware reply. */
+ static acpi_status acer_wmi_buffer(const char *guid, u32 method, void *params,
+                                    size_t size, void *reply, size_t length)
+ {
+     struct acpi_buffer input = { size, params };
+     struct acpi_buffer output = { ACPI_ALLOCATE_BUFFER, NULL };
+     union acpi_object *obj;
+     acpi_status status;
+
+     status = wmi_evaluate_method(guid, 0, method, &input, &output);
+     obj = output.pointer;
+     if (ACPI_SUCCESS(status)) {
+         if (!obj || obj->type != ACPI_TYPE_BUFFER || !obj->buffer.pointer ||
+             obj->buffer.length != length)
+             status = AE_ERROR;
+         else
+             memcpy(reply, obj->buffer.pointer, length);
+     }
+     kfree(obj);
+     return status;
+ }
+
  static acpi_status __init AMW0_find_mailled(void)
  {
      struct wmab_args args;
@@ -2043,13 +2067,15 @@ static struct quirk_entry quirk_acer_nitro = {
          return -EIO;
  
      obj = result.pointer;
-     if (obj && out) {
+     if (!obj || !out) {
+         ret = -ENOMSG;
+     } else {
          switch (obj->type) {
          case ACPI_TYPE_INTEGER:
              *out = obj->integer.value;
              break;
          case ACPI_TYPE_BUFFER:
-             if (obj->buffer.length < sizeof(*out))
+             if (!obj->buffer.pointer || obj->buffer.length < sizeof(*out))
                  ret = -ENOMSG;
              else
                  *out = get_unaligned_le64(obj->buffer.pointer);
@@ -2542,44 +2568,33 @@ static struct quirk_entry quirk_acer_nitro = {
      PLATFORM_PROFILE_LOW_POWER,		/* 4: eco */
  };
 
- /*
-  * The saved-state file and the WMI paths use the predator_v4 thermal profile
-  * enum, not EC mode indices; translate explicitly at this boundary.
-  */
- static int anv15_ec_profile_to_predator_tp(enum platform_profile_option profile)
+ /* Firmware IDs in increasing performance order. The platform and
+  * persistence interfaces must agree about all supported mappings. */
+ static const struct {
+     u8 id;
+     enum platform_profile_option profile;
+ } acer_profiles[] = {
+     { ACER_PREDATOR_V4_THERMAL_PROFILE_ECO, PLATFORM_PROFILE_LOW_POWER },
+     { ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET, PLATFORM_PROFILE_QUIET },
+     { ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED, PLATFORM_PROFILE_BALANCED },
+     { ACER_PREDATOR_V4_THERMAL_PROFILE_PERFORMANCE, PLATFORM_PROFILE_BALANCED_PERFORMANCE },
+     { ACER_PREDATOR_V4_THERMAL_PROFILE_TURBO, PLATFORM_PROFILE_PERFORMANCE },
+ };
+
+ static int acer_profile_id(enum platform_profile_option profile)
  {
-     switch (profile) {
-     case PLATFORM_PROFILE_PERFORMANCE:
-         return ACER_PREDATOR_V4_THERMAL_PROFILE_TURBO;
-     case PLATFORM_PROFILE_BALANCED_PERFORMANCE:
-         return ACER_PREDATOR_V4_THERMAL_PROFILE_PERFORMANCE;
-     case PLATFORM_PROFILE_BALANCED:
-         return ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED;
-     case PLATFORM_PROFILE_QUIET:
-         return ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET;
-     case PLATFORM_PROFILE_LOW_POWER:
-         return ACER_PREDATOR_V4_THERMAL_PROFILE_ECO;
-     default:
-         return -EOPNOTSUPP;
-     }
+     for (int i = 0; i < ARRAY_SIZE(acer_profiles); i++)
+         if (acer_profiles[i].profile == profile)
+             return acer_profiles[i].id;
+     return -EOPNOTSUPP;
  }
 
- static int anv15_ec_profile_from_predator_tp(int tp)
+ static int acer_profile_option(int id)
  {
-     switch (tp) {
-     case ACER_PREDATOR_V4_THERMAL_PROFILE_TURBO:
-         return PLATFORM_PROFILE_PERFORMANCE;
-     case ACER_PREDATOR_V4_THERMAL_PROFILE_PERFORMANCE:
-         return PLATFORM_PROFILE_BALANCED_PERFORMANCE;
-     case ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED:
-         return PLATFORM_PROFILE_BALANCED;
-     case ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET:
-         return PLATFORM_PROFILE_QUIET;
-     case ACER_PREDATOR_V4_THERMAL_PROFILE_ECO:
-         return PLATFORM_PROFILE_LOW_POWER;
-     default:
-         return -EOPNOTSUPP;
-     }
+     for (int i = 0; i < ARRAY_SIZE(acer_profiles); i++)
+         if (acer_profiles[i].id == id)
+             return acer_profiles[i].profile;
+     return -EOPNOTSUPP;
  }
 
  static int anv15_ec_profile_init(void)
@@ -2651,25 +2666,11 @@ static struct quirk_entry quirk_acer_nitro = {
      if (!anv15_ec_profile_available)
          return -ENODEV;
 
-     switch (profile) {
-     case PLATFORM_PROFILE_PERFORMANCE:
-         mode = 0;
-         break;
-     case PLATFORM_PROFILE_BALANCED_PERFORMANCE:
-         mode = 1;
-         break;
-     case PLATFORM_PROFILE_BALANCED:
-         mode = 2;
-         break;
-     case PLATFORM_PROFILE_QUIET:
-         mode = 3;
-         break;
-     case PLATFORM_PROFILE_LOW_POWER:
-         mode = 4;
-         break;
-     default:
+     for (mode = 0; mode < ARRAY_SIZE(anv15_ec_mode_to_profile); mode++)
+         if (anv15_ec_mode_to_profile[mode] == profile)
+             break;
+     if (mode == ARRAY_SIZE(anv15_ec_mode_to_profile))
          return -EOPNOTSUPP;
-     }
 
      writeb(mode, anv15_ec_window + ANV15_EC_PROFILE_MODE_OFFSET);
      status = acpi_evaluate_object(anv15_ec0_q30_handle, NULL, NULL, NULL);
@@ -2710,26 +2711,10 @@ static struct quirk_entry quirk_acer_nitro = {
      if (err)
          return err;
  
-     switch (tp) {
-     case ACER_PREDATOR_V4_THERMAL_PROFILE_TURBO:
-         *profile = PLATFORM_PROFILE_PERFORMANCE;
-         break;
-     case ACER_PREDATOR_V4_THERMAL_PROFILE_PERFORMANCE:
-         *profile = PLATFORM_PROFILE_BALANCED_PERFORMANCE;
-         break;
-     case ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED:
-         *profile = PLATFORM_PROFILE_BALANCED;
-         break;
-     case ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET:
-         *profile = PLATFORM_PROFILE_QUIET;
-         break;
-     case ACER_PREDATOR_V4_THERMAL_PROFILE_ECO:
-         *profile = PLATFORM_PROFILE_LOW_POWER;
-         break;
-     default:
-         return -EOPNOTSUPP;
-     }
- 
+     err = acer_profile_option(tp);
+     if (err < 0)
+         return err;
+     *profile = err;
      return 0;
  }
  
@@ -2740,6 +2725,7 @@ static struct quirk_entry quirk_acer_nitro = {
      int err,tp;
      int on_AC;
  
+     guard(mutex)(&power_state_lock);
      /* Check Power Source */
      on_AC = acer_is_on_ac_power();
      if (on_AC < 0)
@@ -2761,26 +2747,10 @@ static struct quirk_entry quirk_acer_nitro = {
      if (quirks->ec_mmio_profile)
          return anv15_ec_profile_set(profile);
 
-     switch (profile) {
-     case PLATFORM_PROFILE_PERFORMANCE:
-         tp = ACER_PREDATOR_V4_THERMAL_PROFILE_TURBO;
-         break;
-     case PLATFORM_PROFILE_BALANCED_PERFORMANCE:
-         tp = ACER_PREDATOR_V4_THERMAL_PROFILE_PERFORMANCE;
-         break;
-     case PLATFORM_PROFILE_BALANCED:
-         tp = ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED;
-         break;
-     case PLATFORM_PROFILE_QUIET:
-         tp = ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET;
-         break;
-     case PLATFORM_PROFILE_LOW_POWER:
-         tp = ACER_PREDATOR_V4_THERMAL_PROFILE_ECO;
-         break;
-     default:
-         return -EOPNOTSUPP;
-     }
- 
+     tp = acer_profile_id(profile);
+     if (tp < 0)
+         return tp;
+
      err = WMID_gaming_set_misc_setting(ACER_WMID_MISC_SETTING_PLATFORM_PROFILE, tp);
      if (err)
          return err;
@@ -2794,71 +2764,40 @@ static struct quirk_entry quirk_acer_nitro = {
  static int
  acer_predator_v4_platform_profile_probe(void *drvdata, unsigned long *choices)
  {
-     unsigned long supported_profiles;
+     u8 mask = 0;
      int err;
 
      if (quirks->ec_mmio_profile) {
          if (!anv15_ec_profile_available)
              return -ENODEV;
+         /* The EC backend implements every entry in acer_profiles. */
+         mask = U8_MAX;
+     } else {
+         err = WMID_gaming_get_misc_setting(ACER_WMID_MISC_SETTING_SUPPORTED_PROFILES,
+                                             &mask);
+         if (err)
+             return err;
+     }
 
-				 set_bit(PLATFORM_PROFILE_LOW_POWER, choices);
-				 set_bit(PLATFORM_PROFILE_QUIET, choices);
-				 set_bit(PLATFORM_PROFILE_BALANCED, choices);
-				 set_bit(PLATFORM_PROFILE_BALANCED_PERFORMANCE, choices);
-				 set_bit(PLATFORM_PROFILE_PERFORMANCE, choices);
-				 return 0;
-		 }
+     last_non_turbo_profile = INT_MIN;
+     supported_profile_mask = 0;
+     for (int i = 0; i < ARRAY_SIZE(acer_profiles); i++) {
+         u8 id = acer_profiles[i].id;
 
-     err = WMID_gaming_get_misc_setting(ACER_WMID_MISC_SETTING_SUPPORTED_PROFILES,
-                        (u8 *)&supported_profiles);
-     if (err)
-         return err;
- 
-     /* Iterate through supported profiles in order of increasing performance */
-     if (test_bit(ACER_PREDATOR_V4_THERMAL_PROFILE_ECO, &supported_profiles)) {
-         set_bit(PLATFORM_PROFILE_LOW_POWER, choices);
-         acer_predator_v4_max_perf = ACER_PREDATOR_V4_THERMAL_PROFILE_ECO;
-         last_non_turbo_profile = ACER_PREDATOR_V4_THERMAL_PROFILE_ECO;
+         if (!(mask & BIT(id)))
+             continue;
+         supported_profile_mask |= BIT(id);
+         set_bit(acer_profiles[i].profile, choices);
+         acer_predator_v4_max_perf = id;
+         /* Prefer balanced or lower when leaving turbo. */
+         if (id == ACER_PREDATOR_V4_THERMAL_PROFILE_ECO ||
+             id == ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET ||
+             id == ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED || last_non_turbo_profile < 0)
+             last_non_turbo_profile = id;
      }
- 
-     if (test_bit(ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET, &supported_profiles)) {
-         set_bit(PLATFORM_PROFILE_QUIET, choices);
-         acer_predator_v4_max_perf = ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET;
-         last_non_turbo_profile = ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET;
-     }
- 
-     if (test_bit(ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED, &supported_profiles)) {
-         set_bit(PLATFORM_PROFILE_BALANCED, choices);
-         acer_predator_v4_max_perf = ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED;
-         last_non_turbo_profile = ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED;
-     }
- 
-     if (test_bit(ACER_PREDATOR_V4_THERMAL_PROFILE_PERFORMANCE, &supported_profiles)) {
-         set_bit(PLATFORM_PROFILE_BALANCED_PERFORMANCE, choices);
-         acer_predator_v4_max_perf = ACER_PREDATOR_V4_THERMAL_PROFILE_PERFORMANCE;
- 
-         /* We only use this profile as a fallback option in case no prior
-          * profile is supported.
-          */
-         if (last_non_turbo_profile < 0)
-             last_non_turbo_profile = ACER_PREDATOR_V4_THERMAL_PROFILE_PERFORMANCE;
-     }
- 
-     if (test_bit(ACER_PREDATOR_V4_THERMAL_PROFILE_TURBO, &supported_profiles)) {
-         set_bit(PLATFORM_PROFILE_PERFORMANCE, choices);
-         acer_predator_v4_max_perf = ACER_PREDATOR_V4_THERMAL_PROFILE_TURBO;
- 
-         /* We need to handle the hypothetical case where only the turbo profile
-          * is supported. In this case the turbo toggle will essentially be a
-          * no-op.
-          */
-         if (last_non_turbo_profile < 0)
-             last_non_turbo_profile = ACER_PREDATOR_V4_THERMAL_PROFILE_TURBO;
-     }
- 
-     return 0;
+     return supported_profile_mask ? 0 : -ENODEV;
  }
- 
+
  static void acer_power_changed(bool on_ac);
  
  static acpi_status battery_health_set(u8 function, u8 function_status);
@@ -2873,6 +2812,7 @@ static struct quirk_entry quirk_acer_nitro = {
  {
      const int max_retries = 10;
      int delay_ms = 100;
+     supported_profile_mask = 0;
      if (quirks->predator_v4 != 1 && quirks->nitro_sense != 1 && !quirks->nitro_v4)
          return 0;
      for (int attempt = 1; attempt <= max_retries; attempt++) {
@@ -2891,6 +2831,7 @@ static struct quirk_entry quirk_acer_nitro = {
          }
      }
      pr_warn("Platform profile setup failed. Continuing to load without profile support.\n");
+     supported_profile_mask = 0;
      platform_profile_support = false; /* Disable platform profile support if unavailable. */
      
      return 0;
@@ -2898,6 +2839,8 @@ static struct quirk_entry quirk_acer_nitro = {
  
  static int acer_thermal_profile_change(void)
  {
+     guard(mutex)(&power_state_lock);
+
      /*
       * This mode key can rotate each mode or toggle turbo mode.
       * On battery, only ECO and BALANCED mode are available.
@@ -2958,8 +2901,6 @@ static struct quirk_entry quirk_acer_nitro = {
                  }
              }
 
-             if (platform_profile_device)
-                 platform_profile_notify(platform_profile_device);
 
              return 0;
          }
@@ -3010,6 +2951,8 @@ static struct quirk_entry quirk_acer_nitro = {
             }
         }
  
+         if (tp < 0 || tp >= 8 || !(supported_profile_mask & BIT(tp)))
+             return -EOPNOTSUPP;
          err = WMID_gaming_set_misc_setting(ACER_WMID_MISC_SETTING_PLATFORM_PROFILE, tp);
          if (err)
              return err;
@@ -3025,7 +2968,6 @@ static struct quirk_entry quirk_acer_nitro = {
          if (tp != acer_predator_v4_max_perf)
              last_non_turbo_profile = tp;
  
-         platform_profile_notify(platform_profile_device);
      }
  
      return 0;
@@ -3257,13 +3199,28 @@ static struct quirk_entry quirk_acer_nitro = {
      }
  }
  
-static void acer_wmi_notify(union acpi_object *obj, void *context)
+ /* The WMI handler is registered before probe and survives failed binds.
+  * Wait for in-flight notifications before releasing any platform devices. */
+ static DEFINE_MUTEX(acer_event_lock);
+ static bool acer_events_enabled;
+
+ static void acer_enable_events(bool enable)
+ {
+     guard(mutex)(&acer_event_lock);
+     acer_events_enabled = enable;
+ }
+
+ static void acer_wmi_notify(union acpi_object *obj, void *context)
  {
      struct event_return_value return_value;
      u16 device_state;
      const struct key_entry *key;
      u32 scancode;
  
+     guard(mutex)(&acer_event_lock);
+     if (!acer_events_enabled)
+         return;
+
      if (!obj)
          return;
      if (obj->type != ACPI_TYPE_BUFFER) {
@@ -3317,8 +3274,9 @@ static void acer_wmi_notify(union acpi_object *obj, void *context)
         pr_info("pressed turbo button - %d\n", return_value.key_num);
          if (return_value.key_num == 0x4  && !has_cap(ACER_CAP_NITRO_SENSE_V4))
              acer_toggle_turbo();
-         if ((return_value.key_num == 0x5 || (return_value.key_num == 0x4 && has_cap(ACER_CAP_NITRO_SENSE_V4))) && has_cap(ACER_CAP_PLATFORM_PROFILE))
-             acer_thermal_profile_change();
+         if ((return_value.key_num == 0x5 || (return_value.key_num == 0x4 && has_cap(ACER_CAP_NITRO_SENSE_V4))) &&
+             platform_profile_support && !acer_thermal_profile_change())
+             platform_profile_notify(platform_profile_device);
          break;
      case WMID_AC_EVENT:
          if (has_cap(ACER_CAP_PREDATOR_SENSE | ACER_CAP_NITRO_SENSE_V4) &&
@@ -3808,6 +3766,32 @@ static acpi_status __init
  static int cpu_fan_speed = 0;
  static int gpu_fan_speed = 0;
  
+ /* One complete sysfs write, with at most one final newline. */
+ static int acer_copy_record(char *dst, size_t size, const char *buf, size_t count)
+ {
+     if (!count || count >= size || memchr(buf, '\0', count))
+         return -EINVAL;
+     if (buf[count - 1] == '\n')
+         count--;
+     if (!count || memchr(buf, '\n', count))
+         return -EINVAL;
+     memcpy(dst, buf, count);
+     dst[count] = '\0';
+     return 0;
+ }
+
+ static int acer_parse_fields(char *input, int *values, const u8 *limits, size_t fields)
+ {
+     for (size_t i = 0; i < fields; i++) {
+         char *token = strsep(&input, ",");
+
+         if (!token || kstrtoint(token, 10, &values[i]) ||
+             values[i] < 0 || values[i] > limits[i])
+             return -EINVAL;
+     }
+     return input ? -EINVAL : 0;
+ }
+
  static u64 fan_val_calc(int percentage, int fan_index) {
      return (((percentage * 25600) / 100) & 0xFF00) + fan_index;
  }
@@ -3908,6 +3892,7 @@ static acpi_status __init
  static ssize_t predator_fan_speed_store(struct device *dev,
                                              struct device_attribute *attr,
                                              const char *buf, size_t count) {
+     guard(mutex)(&power_state_lock);
      int t_cpu_fan_speed, t_gpu_fan_speed;
      
      char input[9];
@@ -3955,57 +3940,68 @@ static acpi_status __init
      struct acer_predator_state ac_state;
  };
 
- static DEFINE_MUTEX(power_state_lock);
- static struct power_states current_states = {
-     .battery_state = {0, 0, ACER_PREDATOR_V4_THERMAL_PROFILE_ECO},
-     .ac_state = {0, 0, ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED}
- };
+ static struct power_states current_states;
+
+ static bool profile_supported(int id)
+ {
+     return id >= 0 && id < 8 && (supported_profile_mask & BIT(id));
+ }
+
+ static bool power_profiles_available(void)
+ {
+     return profile_supported(ACER_PREDATOR_V4_THERMAL_PROFILE_ECO) ||
+            profile_supported(ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED);
+ }
+
+ static void init_power_states(void)
+ {
+     int eco = ACER_PREDATOR_V4_THERMAL_PROFILE_ECO;
+     int balanced = ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED;
+
+     if (!power_profiles_available())
+         return;
+     guard(mutex)(&power_state_lock);
+     current_states = (struct power_states) {
+         .battery_state.thermal_profile = profile_supported(eco) ? eco : balanced,
+         .ac_state.thermal_profile = profile_supported(balanced) ? balanced : eco,
+     };
+ }
 
  static bool valid_power_state(const struct acer_predator_state *state, bool on_ac)
  {
-     if (state->cpu_fan_speed < 0 || state->cpu_fan_speed > 100 ||
-         state->gpu_fan_speed < 0 || state->gpu_fan_speed > 100)
-         return false;
+     int id = state->thermal_profile;
 
-     switch (state->thermal_profile) {
-     case ACER_PREDATOR_V4_THERMAL_PROFILE_ECO:
-     case ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED:
-         return true;
-     case ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET:
-     case ACER_PREDATOR_V4_THERMAL_PROFILE_PERFORMANCE:
-     case ACER_PREDATOR_V4_THERMAL_PROFILE_TURBO:
-         return on_ac;
-     default:
-         return false;
-     }
+     return state->cpu_fan_speed >= 0 && state->cpu_fan_speed <= 100 &&
+            state->gpu_fan_speed >= 0 && state->gpu_fan_speed <= 100 &&
+            profile_supported(id) &&
+            (on_ac || id == ACER_PREDATOR_V4_THERMAL_PROFILE_ECO ||
+                      id == ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED);
+ }
+
+ static int read_power_state(struct acer_predator_state *state)
+ {
+     enum platform_profile_option profile;
+     int err;
+
+     err = acer_predator_v4_platform_profile_get(NULL, &profile);
+     if (err)
+         return err;
+     state->thermal_profile = acer_profile_id(profile);
+     guard(mutex)(&fan_lock);
+     state->cpu_fan_speed = cpu_fan_speed;
+     state->gpu_fan_speed = gpu_fan_speed;
+     return 0;
  }
 
  static int capture_power_state(bool on_ac)
  {
      struct acer_predator_state state;
-     int err;
+     int err = read_power_state(&state);
 
-     if (quirks->ec_mmio_profile) {
-         enum platform_profile_option profile;
-
-         err = anv15_ec_profile_get(&profile);
-         if (err)
-             return err;
-         state.thermal_profile = anv15_ec_profile_to_predator_tp(profile);
-     } else {
-         u8 tp;
-
-         err = WMID_gaming_get_misc_setting(ACER_WMID_MISC_SETTING_PLATFORM_PROFILE, &tp);
-         if (err)
-             return err;
-         state.thermal_profile = tp;
-     }
-     guard(mutex)(&fan_lock);
-     state.cpu_fan_speed = cpu_fan_speed;
-     state.gpu_fan_speed = gpu_fan_speed;
+     if (err)
+         return err;
      if (!valid_power_state(&state, on_ac))
          return -EINVAL;
-
      if (on_ac)
          current_states.ac_state = state;
      else
@@ -4013,24 +4009,42 @@ static acpi_status __init
      return 0;
  }
 
+ static int write_thermal_profile(int id)
+ {
+     if (!profile_supported(id))
+         return -EOPNOTSUPP;
+     if (quirks->ec_mmio_profile)
+         return anv15_ec_profile_set(acer_profile_option(id));
+     return WMID_gaming_set_misc_setting(ACER_WMID_MISC_SETTING_PLATFORM_PROFILE, id);
+ }
+
  static int apply_power_state(const struct power_states *states, bool on_ac)
  {
      const struct acer_predator_state *state = on_ac ? &states->ac_state :
                                                       &states->battery_state;
+     struct acer_predator_state old;
      int err;
 
      if (!valid_power_state(state, on_ac))
          return -EINVAL;
-
-     if (quirks->ec_mmio_profile)
-         err = anv15_ec_profile_set(anv15_ec_profile_from_predator_tp(state->thermal_profile));
-     else
-         err = WMID_gaming_set_misc_setting(ACER_WMID_MISC_SETTING_PLATFORM_PROFILE,
-                                            state->thermal_profile);
+     err = read_power_state(&old);
      if (err)
          return err;
-     if (ACPI_FAILURE(acer_set_fan_speed(state->cpu_fan_speed, state->gpu_fan_speed)))
+     err = write_thermal_profile(state->thermal_profile);
+     if (err)
+         return err;
+     if (ACPI_FAILURE(acer_set_fan_speed(state->cpu_fan_speed, state->gpu_fan_speed))) {
+         /* A power change may have made the previous profile illegal. */
+         if (valid_power_state(&old, on_ac) &&
+             !write_thermal_profile(old.thermal_profile) &&
+             ACPI_SUCCESS(acer_set_fan_speed(old.cpu_fan_speed, old.gpu_fan_speed)))
+             return -EIO;
+         if (ACPI_FAILURE(acer_set_fan_speed(0, 0)))
+             pr_warn("Could not restore automatic fan control\n");
          return -EIO;
+     }
+     if (state->thermal_profile != acer_predator_v4_max_perf)
+         last_non_turbo_profile = state->thermal_profile;
      return 0;
  }
 
@@ -4038,6 +4052,8 @@ static acpi_status __init
  {
      int err;
 
+     if (!power_profiles_available())
+         return;
      mutex_lock(&power_state_lock);
      err = capture_power_state(!on_ac);
      if (err)
@@ -4070,21 +4086,16 @@ static acpi_status __init
                                      const char *buf, size_t count)
  {
      struct power_states next;
-     int values[6], on_ac, err;
-     char input[32], *cursor = input, *field;
+     static const u8 limits[] = { 100, 100, 6, 100, 100, 6 };
+     int values[ARRAY_SIZE(limits)], on_ac, err;
+     char input[32];
 
-     if (!count || count >= sizeof(input) || memchr(buf, '\0', count))
+     if (acer_copy_record(input, sizeof(input), buf, count) ||
+         acer_parse_fields(input, values, limits, ARRAY_SIZE(limits)))
          return -EINVAL;
-     memcpy(input, buf, count);
-     input[count] = '\0';
-     for (int i = 0; i < ARRAY_SIZE(values); i++) {
-         field = strsep(&cursor, ",");
-         if (!field || kstrtoint(field, 10, &values[i]))
-             return -EINVAL;
-     }
      next.battery_state = (struct acer_predator_state){values[0], values[1], values[2]};
      next.ac_state = (struct acer_predator_state){values[3], values[4], values[5]};
-     if (cursor || !valid_power_state(&next.battery_state, false) ||
+     if (!valid_power_state(&next.battery_state, false) ||
          !valid_power_state(&next.ac_state, true))
          return -EINVAL;
 
@@ -4248,8 +4259,16 @@ static acpi_status __init
      NULL
  };
  
+ static umode_t acer_sense_visible(struct kobject *kobj, struct attribute *attr, int index)
+ {
+     if (attr == &dev_attr_power_profiles.attr && !power_profiles_available())
+         return 0;
+     return attr->mode;
+ }
+
  static struct attribute_group preadtor_sense_attr_group = {
-     .name = "predator_sense", .attrs = predator_sense_attrs
+     .name = "predator_sense", .attrs = predator_sense_attrs,
+     .is_visible = acer_sense_visible,
  };
  
  static struct attribute_group predator_legacy_attr_group = {
@@ -4257,7 +4276,8 @@ static acpi_status __init
  };
  
  static struct attribute_group nitro_sense_v4_attr_group = {
-     .name = "nitro_sense", .attrs = predator_sense_attrs
+     .name = "nitro_sense", .attrs = predator_sense_attrs,
+     .is_visible = acer_sense_visible,
  };
 
  /*
@@ -4419,7 +4439,7 @@ static acpi_status __init
  static acpi_status set_kb_status(int mode, int speed, int brightness,
                                   int direction, int red, int green, int blue){
      /* Use HID path on models where WMI silently ignores RGB commands */
-     if (quirks && quirks->nitro_hid_kb && acer_hid_rgb_dev) {
+     if (quirks && quirks->nitro_hid_kb) {
          int hid_mode = acer_hid_map_mode(mode);
          int ret;
 
@@ -4519,37 +4539,14 @@ static void gaming_kb_arm_zones(void)
         pr_err("Error enabling four-zone keyboard LEDs: %s\n", acpi_format_exception(status));
 }
 
-static acpi_status get_kb_status(struct get_four_zoned_kb_output *out){
+static acpi_status get_kb_status(struct get_four_zoned_kb_output *out)
+ {
      u64 in = 1;
-     acpi_status status;
-     union acpi_object *obj;
-     struct acpi_buffer output = { ACPI_ALLOCATE_BUFFER, NULL };
-     struct acpi_buffer input = { (acpi_size) sizeof(u64), (void *)(&in) };
- 
-     status = wmi_evaluate_method(WMID_GUID4, 0, ACER_WMID_GET_GAMING_KB_BACKLIGHT_METHODID, &input, &output);
-     if (ACPI_FAILURE(status))
-         return status;
-     
-     obj = output.pointer;
- 
-       if (!obj || obj->type != ACPI_TYPE_BUFFER || obj->buffer.length != 16) {
-         pr_err("Unexpected output format getting kb zone status, buffer "
-                "length:%d\n",
-                obj->buffer.length);
-         goto failed;
-       }
- 
-       *out = *((struct get_four_zoned_kb_output  *)obj->buffer.pointer);
- 
-     kfree(obj);
-     return AE_OK;
- 
-     failed:
-           kfree(obj);
-           return AE_ERROR;
+
+     return acer_wmi_buffer(WMID_GUID4, ACER_WMID_GET_GAMING_KB_BACKLIGHT_METHODID,
+                            &in, sizeof(in), out, sizeof(*out));
  }
- 
- 
+
  /* KB Backlight State  */;
  
  struct per_zone_color {
@@ -4740,7 +4737,7 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out){
      u8 zone_ids[] = { 0x1, 0x2, 0x4, 0x8 };
 
      /* Use HID path on models where WMI silently ignores RGB commands */
-     if (quirks && quirks->nitro_hid_kb && acer_hid_rgb_dev) {
+     if (quirks && quirks->nitro_hid_kb) {
          for (int i = 0; i < 4; i++) {
              u32 color = (u32)(*zones[i]);
              u8 r = (color >> 16) & 0xFF;
@@ -4926,6 +4923,29 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out){
   * Platform device
   */
  
+ static int acer_register_groups(struct device *dev)
+ {
+     const struct attribute_group *groups[] = {
+         has_cap(ACER_CAP_TURBO_LED) ? &turbo_sense_attr_group : NULL,
+         has_cap(ACER_CAP_PREDATOR_SENSE) ?
+             (quirks->predator_legacy ? &predator_legacy_attr_group : &preadtor_sense_attr_group) : NULL,
+         has_cap(ACER_CAP_NITRO_SENSE_V4) ? &nitro_sense_v4_attr_group : NULL,
+         has_cap(ACER_CAP_NITRO_SENSE) ? &nitro_sense_attr_group : NULL,
+         quirks->four_zone_kb ? &four_zoned_kb_attr_group : NULL,
+     };
+
+     for (int i = 0; i < ARRAY_SIZE(groups); i++) {
+         int err;
+
+         if (!groups[i])
+             continue;
+         err = devm_device_add_group(dev, groups[i]);
+         if (err)
+             return err;
+     }
+     return 0;
+ }
+
  static int acer_platform_probe(struct platform_device *device)
  {
      int err;
@@ -4946,53 +4966,26 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out){
      if (err)
          goto error_rfkill;
 
-     if (has_cap(ACER_CAP_TURBO_LED)) {
-         err = devm_device_add_group(&device->dev, &turbo_sense_attr_group);
-         if (err)
-             goto error_groups;
-     }
-
      if (has_cap(ACER_CAP_PLATFORM_PROFILE)) {
          err = acer_platform_profile_setup(device);
          if (err)
              goto error_groups;
+         init_power_states();
      }
- 
-     if (has_cap(ACER_CAP_PREDATOR_SENSE)) {
-         /* Use legacy attribute group for older Predator models like PH315-52 */
-         if (quirks->predator_legacy) {
-             err = devm_device_add_group(&device->dev, &predator_legacy_attr_group);
-         } else {
-             err = devm_device_add_group(&device->dev, &preadtor_sense_attr_group);
-         }
-         if (err)
-             goto error_groups;
-     }
-     if (has_cap(ACER_CAP_NITRO_SENSE_V4)) {
-         err = devm_device_add_group(&device->dev, &nitro_sense_v4_attr_group);
-         if (err)
-             goto error_groups;
-     }
-     if (has_cap(ACER_CAP_NITRO_SENSE)){
-         err = devm_device_add_group(&device->dev, &nitro_sense_attr_group);
-         if (err)
-             goto error_groups;
-     }
- 
-     if(quirks->four_zone_kb){
-         err = devm_device_add_group(&device->dev, &four_zoned_kb_attr_group);
-         if (err)
-             goto error_groups;
-         if (quirks->kb_zone_arm)
-             gaming_kb_arm_zones();
-     }
- 
+
+     err = acer_register_groups(&device->dev);
+     if (err)
+         goto error_groups;
+     if (quirks->four_zone_kb && quirks->kb_zone_arm)
+         gaming_kb_arm_zones();
+
      if (has_cap(ACER_CAP_FAN_SPEED_READ)) {
          err = acer_wmi_hwmon_init();
          if (err)
              goto error_groups;
      }
  
+     acer_enable_events(true);
      return 0;
  
  error_groups:
@@ -5011,6 +5004,7 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out){
  
  static void acer_platform_remove(struct platform_device *device)
  {
+     acer_enable_events(false);
      platform_profile_support = false;
      if (has_cap(ACER_CAP_MAILLED))
          acer_led_exit();

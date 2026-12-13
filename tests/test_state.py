@@ -1,6 +1,7 @@
 """Run with python3 -B -m unittest discover -s tests, without hardware or root."""
 
 from contextlib import redirect_stderr
+import errno
 import io
 import json
 import os
@@ -18,18 +19,20 @@ class StateTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
-        paths = patch.multiple(state, DEVICE=root / "sys", STATE=root / "state", LEGACY=root / "etc")
+        paths = patch.multiple(state, DEVICE=root / "sys", STATE=root / "state",
+                               RUNTIME=root / "run", LEGACY=root / "etc")
         paths.start()
         self.addCleanup(paths.stop)
         self.sense = state.DEVICE / "nitro_sense"
         self.keyboard = state.DEVICE / "four_zoned_kb"
-        for directory in (self.sense, self.keyboard, state.STATE, state.LEGACY):
+        for directory in (self.sense, self.keyboard, state.STATE, state.RUNTIME, state.LEGACY):
             directory.mkdir(parents=True)
         self.profiles = self.sense / state.POWER
         self.profiles.write_text("0,0,6,40,70,4\n")
         self.saved = state.STATE / "power.json"
 
     def test_round_trip(self):
+        self.assertEqual(state.run(state.restore), 0)
         self.assertEqual(state.run(state.save), 0)
         self.assertEqual(self.saved.stat().st_mode & 0o777, 0o600)
         self.profiles.write_text("0,0,1,0,0,1")
@@ -43,10 +46,12 @@ class StateTests(unittest.TestCase):
                 (self.keyboard / "active_mode").write_text(mode)
                 control = self.keyboard / mode
                 control.write_text(value)
+                self.assertEqual(state.run(state.restore), 0)
                 self.assertEqual(state.run(state.save), 0)
                 control.write_text("")
                 self.assertEqual(state.run(state.restore), 0)
                 self.assertEqual(control.read_text(), value)
+                (state.STATE / "keyboard.json").unlink()
 
     def test_legacy(self):
         legacy = state.LEGACY / "predator_state"
@@ -108,6 +113,7 @@ class StateTests(unittest.TestCase):
 
     def test_bad_keyboard_does_not_prevent_power_save(self):
         (self.keyboard / "active_mode").write_text("../power_profiles")
+        self.assertEqual(state.run(state.restore), 0)
         with redirect_stderr(io.StringIO()):
             self.assertEqual(state.run(state.save), 1)
         self.assertTrue(self.saved.exists())
@@ -121,6 +127,48 @@ class StateTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 state.restore(self.sense, self.saved, True)
             stream.write.assert_called_once()
+
+    def test_late_device_does_not_replace_profiles(self):
+        state.atomic_save(self.saved, state.POWER, [20, 20, 6, 70, 80, 5])
+        before = self.saved.read_bytes()
+        self.profiles.unlink()
+        self.assertEqual(state.run(state.restore), 0)
+        self.profiles.write_text("0,0,6,0,0,1")
+        self.assertEqual(state.run(state.save), 0)
+        self.assertEqual(self.saved.read_bytes(), before)
+        self.assertEqual(state.run(state.restore), 0)
+        self.assertEqual(self.profiles.read_text(), "20,20,6,70,80,5")
+
+    def test_failed_restore_does_not_disable_other_controls(self):
+        (self.keyboard / "active_mode").write_text(state.EFFECT)
+        (self.keyboard / state.EFFECT).write_text("1,2,70,0,0,1,2")
+        self.assertEqual(state.run(state.restore), 0)
+        state.atomic_save(self.saved, state.POWER, [20, 20, 6, 70, 80, 5])
+        before = self.saved.read_bytes()
+        with patch.object(Path, "open", side_effect=OSError(errno.EIO, "write")), \
+                redirect_stderr(io.StringIO()):
+            self.assertEqual(state.run(state.restore), 1)
+        self.assertEqual(state.run(state.save), 0)
+        self.assertEqual(self.saved.read_bytes(), before)
+        self.assertTrue((state.STATE / "keyboard.json").exists())
+
+    def test_unknown_version_survives_stop(self):
+        self.saved.write_text('{"version":2}')
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(state.run(state.restore), 1)
+        self.assertEqual(state.run(state.save), 0)
+        self.assertEqual(self.saved.read_text(), '{"version":2}')
+
+    def test_empty_hid_cache_is_skipped(self):
+        (self.keyboard / "active_mode").write_text(state.EFFECT)
+        self.assertEqual(state.run(state.restore), 0)
+        self.profiles.unlink()
+        with patch.object(state, "read_control", side_effect=OSError(errno.ENODATA, "empty")):
+            self.assertEqual(state.run(state.save), 0)
+        self.assertFalse((state.STATE / "keyboard.json").exists())
+        with patch.object(state, "read_control", side_effect=OSError(errno.EIO, "read")), \
+                redirect_stderr(io.StringIO()):
+            self.assertEqual(state.run(state.save), 1)
 
     def test_reject_links_and_insecure_modes(self):
         self.saved.symlink_to(self.profiles)

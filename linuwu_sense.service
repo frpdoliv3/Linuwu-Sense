@@ -7,11 +7,13 @@ Type=oneshot
 RemainAfterExit=true
 StateDirectory=linuwu-sense
 StateDirectoryMode=0700
+RuntimeDirectory=linuwu-sense
+RuntimeDirectoryMode=0700
 UMask=0077
 NoNewPrivileges=yes
 ProtectHome=yes
 ProtectSystem=full
-# A missing or corrupt saved profile must not prevent saving new settings.
+# Only controls that completed startup are eligible for saving on stop.
 ExecStart=-/usr/bin/python3 -I /usr/local/lib/linuwu-sense/state.py restore
 ExecStop=/usr/bin/python3 -I /usr/local/lib/linuwu-sense/state.py save
 

@@ -2,6 +2,7 @@
 """Save and restore validated Linuwu Sense sysfs settings for systemd."""
 
 import argparse
+import errno
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import tempfile
 
 DEVICE = Path("/sys/devices/platform/acer-wmi")
 STATE = Path("/var/lib/linuwu-sense")
+RUNTIME = Path("/run/linuwu-sense")
 LEGACY = Path("/etc")
 POWER = "power_profiles"
 EFFECT = "four_zone_mode"
@@ -130,7 +132,13 @@ def save(directory, path, power):
     attribute = POWER if power else (directory / "active_mode").read_text().strip()
     if not power and attribute not in KEYBOARD:
         raise ValueError("unknown active keyboard mode")
-    values = read_control(directory, attribute)
+    try:
+        values = read_control(directory, attribute)
+    except OSError as error:
+        # HID-only keyboards have no effect to report until their first write.
+        if attribute == EFFECT and error.errno == errno.ENODATA:
+            return
+        raise
     if not power and (directory / "active_mode").read_text().strip() != attribute:
         raise OSError("keyboard mode changed during save")
     atomic_save(path, attribute, values)
@@ -141,11 +149,20 @@ def run(action):
     for group in ("nitro_sense", "predator_sense", "four_zoned_kb"):
         directory = DEVICE / group
         power = group != "four_zoned_kb"
-        if not (directory / (POWER if power else "active_mode")).exists():
-            continue
         path = STATE / ("power.json" if power else "keyboard.json")
+        # A separate oneshot process saves on stop. Default to preserving
+        # existing records if startup failed or the device appeared late.
+        ready = RUNTIME / group
         try:
+            if action is restore:
+                ready.unlink(missing_ok=True)
+            elif not ready.is_file():
+                continue
+            if not (directory / (POWER if power else "active_mode")).exists():
+                continue
             action(directory, path, power)
+            if action is restore:
+                ready.touch(mode=0o600, exist_ok=False)
         except (OSError, ValueError, struct.error, RecursionError) as error:
             print(f"{action.__name__} {group}: {error}", file=sys.stderr)
             failed = True

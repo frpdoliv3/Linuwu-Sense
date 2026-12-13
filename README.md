@@ -73,6 +73,8 @@ sudo make uninstall
 
 The kernel handles AC changes in memory. The oneshot `linuwu_sense.service` restores settings after module loading and saves them when stopped, including at shutdown. It uses Python's standard library. The helper validates each profile and replaces `power.json` and `keyboard.json` independently under `/var/lib/linuwu-sense/`. Invalid or missing firmware readings are never saved over a previous profile.
 
+The service tracks each available control under `/run/linuwu-sense/`. It skips saving settings that failed to restore or appeared after startup. Once the device is available, restart the service to retry. An untouched HID keyboard may have no lighting state to save.
+
 On first restore, each missing JSON file falls back to the corresponding legacy file (`/etc/predator_state` or `/etc/four_zone_kb_state`). The legacy files remain untouched. The next successful save creates the new files. Check `journalctl -u linuwu_sense.service` for rejected settings or failed saves.
 
 For manual module reloads, stop the service before unloading and start it after reloading. A direct `rmmod` does not save settings. Uninstallation leaves saved profiles in place.
