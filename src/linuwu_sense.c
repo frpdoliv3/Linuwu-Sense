@@ -2581,50 +2581,21 @@ static struct quirk_entry quirk_acer_nitro = {
      return 0;
  }
  
- static int write_thermal_profile(int id);
- static void remember_profile_change(bool on_ac, int id);
+ static int select_thermal_profile(bool on_ac, int id);
 
  static int
  acer_predator_v4_platform_profile_set(struct device *dev,
                        enum platform_profile_option profile)
  {
-     int err,tp;
-     int on_AC;
- 
-     guard(mutex)(&power_state_lock);
-     /* Check Power Source */
-     on_AC = acer_is_on_ac_power();
-     if (on_AC < 0)
-         return on_AC;
- 
-     /* Blocking these modes since in official version this is not supported when its not plugged in AC! */
-     if(!on_AC && (profile == PLATFORM_PROFILE_PERFORMANCE || profile == PLATFORM_PROFILE_BALANCED_PERFORMANCE || profile == PLATFORM_PROFILE_QUIET)){
-         return -EOPNOTSUPP;
-     }
- 
-     /* turn the fan down i mean its quiet mode | eco mode after all*/
-     if(profile == PLATFORM_PROFILE_QUIET || profile == PLATFORM_PROFILE_LOW_POWER) {
-         acpi_status stat = acer_set_fan_speed(0,0);
-         if(ACPI_FAILURE(stat)){
-             return -EIO;
-         }
-     }
- 
-     tp = acer_profile_id(profile);
-     if (tp < 0)
-         return tp;
+     int on_ac;
 
-     err = write_thermal_profile(tp);
-     if (err)
-         return err;
- 
-     remember_profile_change(on_AC, tp);
-     if (!quirks->ec_mmio_profile && tp != acer_predator_v4_max_perf)
-         last_non_turbo_profile = tp;
- 
-     return 0;
+     guard(mutex)(&power_state_lock);
+     on_ac = acer_is_on_ac_power();
+     if (on_ac < 0)
+         return on_ac;
+     return select_thermal_profile(on_ac, acer_profile_id(profile));
  }
- 
+
  static int
  acer_predator_v4_platform_profile_probe(void *drvdata, unsigned long *choices)
  {
@@ -2721,12 +2692,9 @@ static struct quirk_entry quirk_acer_nitro = {
              if (on_AC < 0)
                  return on_AC;
 
-             mutex_lock(&anv15_ec_profile_lock);
-             err = anv15_ec_profile_get_locked(&cur_profile);
-             if (err) {
-                 mutex_unlock(&anv15_ec_profile_lock);
+             err = anv15_ec_profile_get(&cur_profile);
+             if (err)
                  return err;
-             }
              if (!on_AC) {
                  next_profile = cur_profile == PLATFORM_PROFILE_LOW_POWER
                      ? PLATFORM_PROFILE_BALANCED
@@ -2753,20 +2721,7 @@ static struct quirk_entry quirk_acer_nitro = {
                      : PLATFORM_PROFILE_PERFORMANCE;
              }
 
-             err = anv15_ec_profile_set_locked(next_profile);
-             mutex_unlock(&anv15_ec_profile_lock);
-             if (err)
-                 return err;
-
-             if(next_profile == PLATFORM_PROFILE_QUIET || next_profile == PLATFORM_PROFILE_LOW_POWER) {
-                 acpi_status stat = acer_set_fan_speed(0,0);
-                 if(ACPI_FAILURE(stat)){
-                     return -EIO;
-                 }
-             }
-
-             remember_profile_change(on_AC, acer_profile_id(next_profile));
-             return 0;
+             return select_thermal_profile(on_AC, acer_profile_id(next_profile));
          }
 
          err = WMID_gaming_get_misc_setting(ACER_WMID_MISC_SETTING_PLATFORM_PROFILE, &current_tp);
@@ -2815,24 +2770,7 @@ static struct quirk_entry quirk_acer_nitro = {
             }
         }
  
-         if (tp < 0 || tp >= 8 || !(supported_profile_mask & BIT(tp)))
-             return -EOPNOTSUPP;
-         err = WMID_gaming_set_misc_setting(ACER_WMID_MISC_SETTING_PLATFORM_PROFILE, tp);
-         if (err)
-             return err;
- 
-         /* the quiter you become the more you'll be able to hear! */
-         if(tp == ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET || tp == ACER_PREDATOR_V4_THERMAL_PROFILE_ECO) {
-             acpi_status stat = acer_set_fan_speed(0,0);
-             if(ACPI_FAILURE(stat)){
-                 return -EIO;
-             }
-         }
-         remember_profile_change(on_AC, tp);
-         /* Store non-turbo profile for turbo mode toggle*/
-         if (tp != acer_predator_v4_max_perf)
-             last_non_turbo_profile = tp;
- 
+         return select_thermal_profile(on_AC, tp);
      }
  
      return 0;
@@ -3737,11 +3675,9 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
      return WMID_gaming_set_misc_setting(ACER_WMID_MISC_SETTING_PLATFORM_PROFILE, id);
  }
 
- static int apply_power_state(const struct power_states *states, bool on_ac,
+ static int apply_power_state(const struct acer_predator_state *state, bool on_ac,
                               const struct acer_predator_state *old)
  {
-     const struct acer_predator_state *state = on_ac ? &states->ac_state :
-                                                      &states->battery_state;
      int err;
 
      if (!valid_power_state(state, on_ac))
@@ -3770,6 +3706,31 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
      return 0;
  }
 
+ /* Both the mode key and platform profile setter hold power_state_lock. */
+ static int select_thermal_profile(bool on_ac, int id)
+ {
+     struct acer_predator_state target = { .thermal_profile = id };
+     struct acer_predator_state old;
+     int err;
+
+     if (!valid_power_state(&target, on_ac))
+         return -EOPNOTSUPP;
+     if (id == ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET ||
+         id == ACER_PREDATOR_V4_THERMAL_PROFILE_ECO) {
+         err = read_power_state(&old);
+         if (err)
+             return err;
+         err = apply_power_state(&target, on_ac, &old);
+     } else {
+         err = write_thermal_profile(id);
+         if (!err && !quirks->ec_mmio_profile && id != acer_predator_v4_max_perf)
+             last_non_turbo_profile = id;
+     }
+     if (!err)
+         remember_profile_change(on_ac, id);
+     return err;
+ }
+
  static void acer_power_changed(bool on_ac)
  {
      struct acer_predator_state old;
@@ -3787,7 +3748,7 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
      if (err)
          pr_warn("Could not capture previous power profile: %d\n", err);
      /* A missing rollback snapshot must not block switching off Turbo. */
-     err = apply_power_state(&current_states, on_ac, err ? NULL : &old);
+     err = apply_power_state(power_state_for(on_ac), on_ac, err ? NULL : &old);
      pending_power_state = err ? power_state_for(on_ac) : NULL;
      if (!err)
          active_supply = on_ac;
@@ -3844,7 +3805,8 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
      err = read_power_state(&old);
      if (err)
          return err;
-     err = apply_power_state(&next, on_ac, &old);
+     err = apply_power_state(on_ac ? &next.ac_state : &next.battery_state,
+                             on_ac, &old);
      if (err)
          return err;
      current_states = next;

@@ -196,6 +196,37 @@ class PowerTransitions(unittest.TestCase):
         self.assertEqual(self.driver.hotkey(), 0)
         self.check_stop([20, 30, 6, 70, 80, 4])
 
+    def test_automatic_fans_and_profile_are_applied_together(self):
+        for on_ac in (False, True):
+            target = 0 if on_ac else 6
+            initial = [20, 30, 1, 70, 80, 5]
+            for key in (False, True):
+                for bad_write, bad_fan in ((1, 0), (0, 1), (2, 1), (0, 0)):
+                    with self.subTest(ac=on_ac, key=key, write=bad_write, fan=bad_fan):
+                        self.start(on_ac, initial)
+                        self.driver.inject_failures(bad_write, bad_fan)
+                        result = self.driver.hotkey() if key else self.driver.set_profile(target)
+                        self.driver.inject_failures(0, 0)
+                        if bad_write or bad_fan:
+                            self.assertEqual(result, -errno.EIO)
+                            if bad_write != 2:
+                                self.check_active("70,80,5" if on_ac else "20,30,1")
+                            self.check_stop(initial)
+                        else:
+                            self.assertEqual(result, 0)
+                            self.check_active(f"0,0,{target}")
+                            self.check_stop([20, 30, 1, 0, 0, 0] if on_ac else
+                                            [0, 0, 6, 70, 80, 5])
+
+    def test_unsupported_quiet_does_not_change_fans(self):
+        self.start(True)
+        previous = self.driver.set_supported_profiles((1 << 1) | (1 << 5) | (1 << 6))
+        try:
+            self.assertEqual(self.driver.set_profile(0), -errno.EOPNOTSUPP)
+            self.check_active("70,80,5")
+        finally:
+            self.driver.set_supported_profiles(previous)
+
     def test_pair_write_rollback_and_recovery(self):
         target = b"12,14,1,25,30,4"
         for rollback_fails in (False, True):
