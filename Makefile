@@ -86,8 +86,8 @@ install:
 	sudo cp -a dkms.conf dkms-sign.sh Makefile src $(SRCDIR)/
 	sudo find $(SRCDIR)/src \( -name '*.o' -o -name '*.ko' -o -name '*.mod*' -o -name '*.cmd' -o -name 'Module.symvers' -o -name 'modules.order' \) -delete
 	sudo dkms add -m $(MODNAME) -v $(PKGVER)
-	sudo dkms build -m $(MODNAME) -v $(PKGVER)
-	sudo dkms install -m $(MODNAME) -v $(PKGVER) --force
+	sudo dkms build -m $(MODNAME) -v $(PKGVER) -k $(KVER)
+	sudo dkms install -m $(MODNAME) -v $(PKGVER) -k $(KVER) --force
 	@echo "$(MODNAME)" | sudo tee /etc/modules-load.d/$(MODNAME).conf > /dev/null
 	# Force a real reload: if any linuwu_sense.ko is already loaded (e.g. a
 	# manually insmod'd test build), plain modprobe below is a no-op and
