@@ -104,6 +104,27 @@ def atomic_save(path, attribute, values):
         Path(tmp.name).unlink(missing_ok=True)
 
 
+def write_control(directory, attribute, values):
+    payload = encode(attribute, values).encode("ascii")
+    # sysfs expects a single complete write per transaction.
+    with (directory / attribute).open("wb", buffering=0) as f:
+        if f.write(payload) != len(payload):
+            raise OSError("incomplete sysfs write")
+
+
+def reset_power(directory):
+    # The driver validates both triplets before applying either. Only EINVAL
+    # permits trying a model that supports just one of Eco (6) and Balanced (1).
+    for battery, ac in ((6, 1), (1, 1), (6, 6)):
+        try:
+            write_control(directory, POWER, [0, 0, battery, 0, 0, ac])
+            return
+        except OSError as error:
+            if error.errno != errno.EINVAL:
+                raise
+    raise ValueError("no supported default power profile")
+
+
 def restore(directory, path, power):
     try:
         data = read_file(path)
@@ -111,6 +132,8 @@ def restore(directory, path, power):
         try:
             attribute, values = legacy_settings(power)
         except FileNotFoundError:
+            if power:
+                reset_power(directory)
             return
     else:
         record = json.loads(data)
@@ -121,11 +144,7 @@ def restore(directory, path, power):
 
     if attribute not in ((POWER,) if power else KEYBOARD):
         raise ValueError("unexpected control")
-    payload = encode(attribute, values).encode("ascii")
-    # sysfs expects a single complete write per transaction.
-    with (directory / attribute).open("wb", buffering=0) as f:
-        if f.write(payload) != len(payload):
-            raise OSError("incomplete sysfs write")
+    write_control(directory, attribute, values)
 
 
 def save(directory, path, power):
