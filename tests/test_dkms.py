@@ -91,6 +91,53 @@ fi
         self.assertFalse(self.current.exists())
         self.execute("bash", "./dkms-source.sh", "registered", success=False)
 
+    def test_remove_historical_registrations(self):
+        for name, version in (("linuwu-sense", "0.1.0"), ("linuwu_sense", "6.13"),
+                              ("linuwu-sense", "25.701")):
+            with self.subTest(name=name, version=version):
+                old = self.register(name, version)
+                self.execute("bash", "./dkms-source.sh", "registered")
+                self.assertFalse(self.log.exists())
+                self.execute("make", "dkms-remove")
+                self.assertEqual(self.log.read_text().strip(),
+                                 f"remove -m {name} -v {version} --all")
+                self.log.unlink()
+                self.assertFalse(old.exists())
+                self.assertFalse((self.db / name / version / "source").is_symlink())
+
+    def test_empty_database_and_malformed_metadata_are_distinct(self):
+        def status():
+            return self.execute("bash", "./dkms-source.sh", "registered", success=False)
+
+        self.assertEqual(status().returncode, 1)
+        self.execute("make", "dkms-remove")
+        source = self.db / "linuwu_sense/1.0/source"
+        source.mkdir(parents=True)
+        self.assertEqual(status().returncode, 2)
+        self.execute("make", "dkms-remove", success=False)
+        self.assertTrue(source.is_dir())
+        self.assertFalse(self.log.exists())
+
+    def test_unknown_registration_blocks_removal(self):
+        old = self.register("linuwu-sense", "42.0")
+        result = self.execute("bash", "./dkms-source.sh", "registered", success=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("42.0", result.stderr)
+        self.execute("make", "dkms-remove", success=False)
+        self.assertEqual((old / "dkms.conf").read_text(), "UNTRUSTED")
+        self.assertFalse(self.log.exists())
+
+    def test_uninstaller_checks_registration_errors(self):
+        script, _ = Path("uninstall.sh").read_text().split("# Run main function")
+        self.stub("lsmod", "exit 0")
+        self.stub("systemctl", "exit 1")
+        for action in ("remove_dkms", "verify_uninstallation"):
+            self.execute("bash", "-c", script + "\n" + action)
+        (self.db / "linuwu_sense/1.0/source").mkdir(parents=True)
+        for action in ("remove_dkms", "verify_uninstallation"):
+            self.execute("bash", "-c", script + "\n" + action, success=False)
+        self.assertFalse(self.log.exists())
+
     def test_unknown_directory_survives_add_and_remove(self):
         self.current.mkdir()
         marker = self.current / "keep"

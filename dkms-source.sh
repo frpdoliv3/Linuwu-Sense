@@ -3,22 +3,39 @@
 # configuration. Earlier installers could leave that file writable by users.
 set -euo pipefail
 
-version=$(sed -n 's/^PACKAGE_VERSION="\([0-9.]*\)"$/\1/p' dkms.conf)
-[[ $version =~ ^[0-9]+(\.[0-9]+)*$ ]] || exit 1
+version=$(sed -n 's/^PACKAGE_VERSION="\([0-9.]*\)"$/\1/p' dkms.conf) || exit 2
+[[ $version =~ ^[0-9]+(\.[0-9]+)*$ ]] || exit 2
 current=linuwu_sense/$version
-packages=("$current" linuwu-sense/1.0 linuwu-sense/1.0.0)
+packages=("$current" linuwu-sense/1.0 linuwu-sense/1.0.0
+          linuwu-sense/0.1.0 linuwu-sense/25.701 linuwu_sense/6.13)
 sources=/usr/src
 database=/var/lib/dkms
 
+# "registered" reserves status 1 for a clean absence.
 fail() {
     echo "$*" >&2
-    exit 1
+    exit 2
 }
+
+# Refuse to silently leave another version registered for automatic builds.
+for link in "$database"/{linuwu_sense,linuwu-sense}/*/source; do
+    [[ -e $link || -L $link ]] || continue
+    for package in "${packages[@]}"; do
+        [[ $link != "$database/$package/source" ]] || continue 2
+    done
+    fail "Unsupported DKMS registration at $link"
+done
 
 registered=()
 for package in "${packages[@]}"; do
     link=$database/$package/source
+    dest=$sources/${package/\//-}
     if [[ -L $link ]]; then
+        [[ ! -L $dest && $(readlink -m "$link") == "$dest" ]] ||
+            fail "Unexpected DKMS source link at $link"
+        [[ ! -e $dest || -d $dest ]] || fail "Unexpected source at $dest"
+        [[ $(pwd -P) != "$dest" && $(pwd -P) != "$dest/"* ]] ||
+            fail "Run the installer from a checkout outside $dest"
         registered+=("$package")
     elif [[ -e $link ]]; then
         fail "Unexpected DKMS source entry at $link"
@@ -36,13 +53,7 @@ esac
 for package in "${packages[@]}"; do
     link=$database/$package/source
     dest=$sources/${package/\//-}
-    if [[ -L $link ]]; then
-        [[ ! -L $dest && $(readlink -m "$link") == "$dest" ]] ||
-            fail "Unexpected DKMS source link at $link"
-        [[ ! -e $dest || -d $dest ]] || fail "Unexpected source at $dest"
-        [[ $(pwd -P) != "$dest" && $(pwd -P) != "$dest/"* ]] ||
-            fail "Run the installer from a checkout outside $dest"
-    elif [[ $1 != remove && ( -e $dest || -L $dest ) ]]; then
+    if [[ ! -L $link && $1 != remove && ( -e $dest || -L $dest ) ]]; then
         fail "Unregistered source at $dest. Inspect and move it aside before installing."
     fi
 done
