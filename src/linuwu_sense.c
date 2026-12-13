@@ -2856,42 +2856,29 @@ static struct quirk_entry quirk_acer_nitro = {
      return 0;
  }
  
- static void acer_kbd_dock_get_initial_state(void)
+ static void acer_kbd_dock_refresh(void)
  {
-     u8 *output, input[8] = { 0x05, 0x00, };
-     struct acpi_buffer input_buf = { sizeof(input), input };
-     struct acpi_buffer output_buf = { ACPI_ALLOCATE_BUFFER, NULL };
-     union acpi_object *obj;
+     u8 input[8] = { 0x05 }, output[8];
      acpi_status status;
-     int sw_tablet_mode;
- 
-     status = wmi_evaluate_method(WMID_GUID3, 0, 0x2, &input_buf, &output_buf);
+
+     status = acer_wmi_buffer(WMID_GUID3, 0x2, input, sizeof(input),
+                              output, sizeof(output));
      if (ACPI_FAILURE(status)) {
-         pr_err("Error getting keyboard-dock initial status: %s\n",
+         pr_err("Error getting keyboard-dock status: %s\n",
                 acpi_format_exception(status));
          return;
      }
- 
-     obj = output_buf.pointer;
-     if (!obj || obj->type != ACPI_TYPE_BUFFER || obj->buffer.length != 8) {
-         pr_err("Unexpected output format getting keyboard-dock initial status\n");
-         goto out_free_obj;
-     }
- 
-     output = obj->buffer.pointer;
+
      if (output[0] != 0x00 || (output[3] != 0x05 && output[3] != 0x45)) {
-         pr_err("Unexpected output [0]=0x%02x [3]=0x%02x getting keyboard-dock initial status\n",
+         pr_err("Unexpected output [0]=0x%02x [3]=0x%02x getting keyboard-dock status\n",
                 output[0], output[3]);
-         goto out_free_obj;
+         return;
      }
- 
-     sw_tablet_mode = acer_kbd_dock_state_to_sw_tablet_mode(output[4]);
-     input_report_switch(acer_wmi_input_dev, SW_TABLET_MODE, sw_tablet_mode);
- 
- out_free_obj:
-     kfree(obj);
+
+     input_report_switch(acer_wmi_input_dev, SW_TABLET_MODE,
+                         acer_kbd_dock_state_to_sw_tablet_mode(output[4]));
  }
- 
+
  static void acer_kbd_dock_event(const struct event_return_value *event)
  {
      int sw_tablet_mode;
@@ -2907,9 +2894,7 @@ static struct quirk_entry quirk_acer_nitro = {
  /*
   * Rfkill devices
   */
- static void acer_rfkill_update(struct work_struct *ignored);
- static DECLARE_DELAYED_WORK(acer_rfkill_work, acer_rfkill_update);
- static void acer_rfkill_update(struct work_struct *ignored)
+ static void acer_rfkill_refresh(void)
  {
      u32 state;
      acpi_status status;
@@ -2930,12 +2915,18 @@ static struct quirk_entry quirk_acer_nitro = {
              rfkill_set_sw_state(bluetooth_rfkill, !state);
      }
  
-     if (has_cap(ACER_CAP_THREEG) && wmi_has_guid(WMID_GUID3)) {
-         status = get_u32(&state, ACER_WMID3_GDS_THREEG);
+     if (has_cap(ACER_CAP_THREEG)) {
+         status = get_u32(&state, ACER_CAP_THREEG);
          if (ACPI_SUCCESS(status))
              rfkill_set_sw_state(threeg_rfkill, !state);
      }
- 
+ }
+
+ static void acer_rfkill_update(struct work_struct *ignored);
+ static DECLARE_DELAYED_WORK(acer_rfkill_work, acer_rfkill_update);
+ static void acer_rfkill_update(struct work_struct *ignored)
+ {
+     acer_rfkill_refresh();
      schedule_delayed_work(&acer_rfkill_work, round_jiffies_relative(HZ));
  }
  
@@ -3074,6 +3065,17 @@ static struct quirk_entry quirk_acer_nitro = {
  {
      guard(mutex)(&acer_event_lock);
      acer_events_enabled = enable;
+     if (!enable || !acer_wmi_input_dev)
+         return;
+
+     /* Events during probe were ignored. Serialize the final snapshot with
+      * callbacks so a newer notification always wins over these reads. */
+     if (!ec_raw_mode)
+         acer_rfkill_refresh();
+     if (has_cap(ACER_CAP_KBD_DOCK)) {
+         acer_kbd_dock_refresh();
+         input_sync(acer_wmi_input_dev);
+     }
  }
 
  static void acer_wmi_notify(union acpi_object *obj, void *context)
@@ -3252,7 +3254,7 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
      }
  
      if (has_cap(ACER_CAP_KBD_DOCK))
-         acer_kbd_dock_get_initial_state();
+         acer_kbd_dock_refresh();
  
      err = input_register_device(acer_wmi_input_dev);
      if (err)
@@ -5111,6 +5113,9 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out)
  
  static void __exit acer_wmi_exit(void)
  {
+     /* Drain callbacks and prevent another probe before freeing input. */
+     platform_device_unregister(acer_platform_device);
+
      if (wmi_has_guid(ACERWMID_EVENT_GUID))
          acer_wmi_input_destroy();
  
@@ -5119,7 +5124,6 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out)
  
      hid_unregister_driver(&acer_hid_rgb_driver);
      remove_debugfs();
-     platform_device_unregister(acer_platform_device);
      platform_driver_unregister(&acer_platform_driver);
      anv15_ec_profile_exit();
 
