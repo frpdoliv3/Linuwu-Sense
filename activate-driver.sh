@@ -48,11 +48,18 @@ if systemctl is-active --quiet "$service"; then
 fi
 for module in acer_wmi linuwu_sense; do
     if [[ -d /sys/module/$module ]]; then
-        rmmod "$module"
+        if ! rmmod "$module"; then
+            echo "Could not unload $module. Close applications using the driver and retry installation, or reboot and retry." >&2
+            exit 1
+        fi
         removed+=("$module")
     fi
 done
 modprobe linuwu_sense
+if [[ ! -d /sys/module/linuwu_sense ]]; then
+    echo "linuwu_sense did not load" >&2
+    exit 1
+fi
 loaded=true
 
 changed+=("$blacklist")
