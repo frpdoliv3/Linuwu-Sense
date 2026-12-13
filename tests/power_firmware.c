@@ -97,6 +97,13 @@ int store(const char *settings)
     return power_profiles_store(NULL, NULL, settings, strlen(settings));
 }
 
+void inject_failures(int bad_write, int bad_fan)
+{
+    writes = fan_commands = 0;
+    fail_write = bad_write;
+    fail_fan = bad_fan;
+}
+
 int start(int plugged_in, const char *settings)
 {
     on_ac = plugged_in;
