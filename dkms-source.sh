@@ -141,7 +141,6 @@ stage_source() (
     install -d -o root -g root -m 0755 "$tmp/new" "$tmp/new/src"
     install -o root -g root -m 0644 Makefile "$tmp/new/"
     install -o root -g root -m 0644 src/linuwu_sense.c "$tmp/new/src/"
-    install -o root -g root -m 0755 dkms-sign.sh "$tmp/new/"
     # DKMS must see the registered name while retiring a legacy package.
     sed -e "s/^PACKAGE_NAME=.*/PACKAGE_NAME=\"${package%\/*}\"/" \
         -e "s/^PACKAGE_VERSION=.*/PACKAGE_VERSION=\"${package#*\/}\"/" dkms.conf > "$tmp/config"

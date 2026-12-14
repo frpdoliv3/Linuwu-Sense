@@ -1,27 +1,52 @@
-1. Create a folder to store the keys
+DKMS builds
+===========
 
-# creates folder in home/userName/ directory
-mkdir -p ~/module-signing
-cd ~/module-signing
+Use DKMS native signing. DKMS strips the module, signs it, then compresses
+and stages it. A POST_BUILD hook is too late to sign the staged file.
+See https://github.com/dkms-project/dkms#module-signing and
+https://docs.kernel.org/admin-guide/module-signing.html#signed-modules-and-stripping
 
-2. Generate the keys
+Check your distribution's existing DKMS signing configuration first. If
+its key is already enrolled, no project-specific setup is necessary.
+To reuse an existing MOK, keep both files in a persistent root-controlled
+location accessible during unattended builds. Protect the private key
+with mode 0600. Set both paths in /etc/dkms/framework.conf, for example
 
-openssl req -new -x509 -newkey rsa:2048 -keyout MOK.priv -outform DER -out MOK.der \
-    -nodes -days 36500 -subj "/CN=LinuwuKey/"
+    mok_signing_key="/etc/dkms/keys/MOK.priv"
+    mok_certificate="/etc/dkms/keys/MOK.der"
 
-3. Makefile usage
-....
+These settings affect all DKMS modules. Check both files exist before
+rebuilding, since DKMS may generate a new pair if either is missing.
+DKMS builds no longer search the invoking user's home for keys.
 
-4. Enroll the key
+If your system uses shim and the certificate is not enrolled, import
+the public DER certificate with sudo mokutil --import /etc/dkms/keys/MOK.der
+and confirm enrollment through MOK Manager at reboot. Never import or
+share the private key.
 
-sudo mokutil --import ~/module-signing/MOK.der
+After registering the sources, build for the intended kernel. Check the
+staged module before installation and the installed copy afterwards.
+For the running kernel and the current package version, use
 
-# setup a temp password
-# reboot
-# select enroll mok
-# select key 0
-# select enroll
+    sudo dkms build -m linuwu_sense -v 1.0 -k "$(uname -r)"
+    modinfo -F signer /var/lib/dkms/linuwu_sense/1.0/"$(uname -r)"/*/module/linuwu_sense.ko*
+    modinfo -F signer linuwu_sense
 
+Confirm the expected signer. This identifies the certificate on the
+artifact. Kernel trust and acceptance still depend on the target system.
 
-# The steps 3 and 4 can be interchangeable, BUT make sure the module is SIGNED before it is loaded, which is
-# carried out in step 3 anyways during Makefile usage.
+Standalone builds
+=================
+
+Plain make signs src/linuwu_sense.ko when ~/module-signing/MOK.priv and
+~/module-signing/MOK.der exist. To create a new pair in an empty directory
+
+    mkdir -m 700 ~/module-signing
+    cd ~/module-signing
+    umask 077
+    openssl req -new -x509 -newkey rsa:2048 -nodes -days 3650 \
+        -subj "/CN=LinuwuKey/" -addext "extendedKeyUsage=codeSigning" \
+        -keyout MOK.priv -outform DER -out MOK.der
+
+Run make from the checkout. Check with modinfo -F signer src/linuwu_sense.ko.
+Do not strip a signed module.

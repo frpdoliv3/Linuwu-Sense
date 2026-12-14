@@ -17,6 +17,10 @@ Before installing, ensure you have:
 - `systemd` and Python 3.8+ (for saving and restoring settings)
 - Root privileges
 
+## Module signing
+
+For Secure Boot, configure [DKMS signing](module_signing_readme) before installation. If you previously used the home directory MOK with the project hook, configure the same key in DKMS for unattended builds.
+
 ## Installation Methods
 
 ### Method 1: Using the Installer Script (Recommended)

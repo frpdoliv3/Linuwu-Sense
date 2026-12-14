@@ -25,7 +25,7 @@ class InstallTests(unittest.TestCase):
         self.assertIn("modules=/lib/modules", script)
         script = script.replace("modules=/lib/modules", 'modules="$PWD/modules"')
         (self.root / "dkms-source.sh").write_text(script)
-        for file in ("Makefile", "dkms.conf", "dkms-sign.sh", "src/linuwu_sense.c"):
+        for file in ("Makefile", "dkms.conf", "src/linuwu_sense.c"):
             (self.root / file).parent.mkdir(exist_ok=True)
             shutil.copyfile(file, self.root / file)
         self.stub("install", """[[ $1 == -d ]] && { directory=-d; shift; }
@@ -80,7 +80,7 @@ fi
         self.execute("make", "dkms-add")
         self.assertEqual(self.log.read_text().strip(), "add -m linuwu_sense -v 1.0")
         expected = {"Makefile": 0o644, "dkms.conf": 0o644,
-                    "dkms-sign.sh": 0o755, "src/linuwu_sense.c": 0o644}
+                    "src/linuwu_sense.c": 0o644}
         self.assertEqual({str(p.relative_to(self.current)): p.stat().st_mode & 0o777
                           for p in self.current.rglob("*") if p.is_file()}, expected)
 
