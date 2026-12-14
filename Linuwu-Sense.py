@@ -31,6 +31,16 @@ NITRO_SENSE_PATH = "/sys/module/linuwu_sense/drivers/platform:acer-wmi/acer-wmi/
 FOUR_ZONED_KB_PATH = "/sys/module/linuwu_sense/drivers/platform:acer-wmi/acer-wmi/four_zoned_kb"
 
 LIGHTING_MODES = ("four_zone_mode", "per_zone_mode")
+EFFECT_LIMITS = (7, 9, 100, 2, 255, 255, 255)
+
+
+def validate_effect(values):
+    fields = ("mode", "speed", "brightness", "direction", "red", "green", "blue")
+    for field, value, limit in zip(fields, values, EFFECT_LIMITS):
+        if not 0 <= value <= limit:
+            raise ValueError(f"{field} must be between 0 and {limit}")
+    if values[0] in (3, 4) and values[3] == 0:
+        raise ValueError("wave and shifting require direction 1 or 2")
 
 
 def select_lighting(profile):
@@ -80,14 +90,14 @@ def validate_profile(profile):
                 fields = fields[4:]
                 limits = (100,)
             elif key == "four_zone_mode":
-                limits = (7, 9, 100, 2, 255, 255, 255)
+                limits = EFFECT_LIMITS
             else:
                 limits = (100, 100)
             valid = len(fields) == len(limits) and all(
                 re.fullmatch(r"0|[1-9][0-9]{0,2}", field) and int(field) <= limit
                 for field, limit in zip(fields, limits))
-            if valid and key == "four_zone_mode" and fields[0] in ("3", "4"):
-                valid = fields[3] != "0"
+            if valid and key == "four_zone_mode":
+                validate_effect(tuple(map(int, fields)))
         else:
             raise ValueError(f"Unknown profile field {key}")
         if not valid:
@@ -244,21 +254,10 @@ class LinuwuSenseController:
         6: Meteor - Meteor-like effect
         7: Twinkling - Twinkling light effect
         """
-        if not (0 <= mode <= 7):
-            print("Error: Mode must be between 0 and 7")
-            return False
-        if not (0 <= speed <= 9):
-            print("Error: Speed must be between 0 and 9")
-            return False
-        if not (0 <= brightness <= 100):
-            print("Error: Brightness must be between 0 and 100")
-            return False
-        # Direction validation - some modes ignore direction, so 0 is valid
-        if not (0 <= direction <= 2):
-            print("Error: Direction must be 0 (ignored), 1 (right to left), or 2 (left to right)")
-            return False
-        if not all(0 <= c <= 255 for c in [red, green, blue]):
-            print("Error: RGB values must be between 0 and 255")
+        try:
+            validate_effect((mode, speed, brightness, direction, red, green, blue))
+        except ValueError as error:
+            print(f"Error: {error}")
             return False
         
         return self._write_four_zone_sysfs('four_zone_mode', 
@@ -355,6 +354,15 @@ class LinuwuSenseController:
             print(f"  {profile.stem}")
 
 
+class FourZoneMode(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        try:
+            validate_effect(values)
+        except ValueError as error:
+            raise argparse.ArgumentError(self, str(error)) from error
+        setattr(namespace, self.dest, values)
+
+
 class PerZoneMode(argparse.Action):
     """Parse four hex colors and one decimal brightness before running actions."""
 
@@ -407,7 +415,7 @@ Examples:
                        help='List all saved profiles')
     
     # Fan control
-    parser.add_argument('--fan-speed', nargs=2, type=int, metavar=('CPU', 'GPU'),
+    parser.add_argument('--fan-speed', nargs=2, type=int, choices=range(101), metavar=('CPU', 'GPU'),
                        help='Set CPU and GPU fan speeds (0-100, 0=auto)')
     
     # Battery control
@@ -421,7 +429,7 @@ Examples:
                        help='Stop battery calibration')
     
     # RGB keyboard control
-    parser.add_argument('--four-zone-mode', nargs=7, type=int, 
+    parser.add_argument('--four-zone-mode', nargs=7, type=int, action=FourZoneMode,
                        metavar=('MODE', 'SPEED', 'BRIGHTNESS', 'DIRECTION', 'RED', 'GREEN', 'BLUE'),
                        help='Set four-zone RGB mode (0-7, 0-9, 0-100, 0-2, 0-255, 0-255, 0-255)')
     parser.add_argument('--per-zone-mode', nargs=5, action=PerZoneMode,

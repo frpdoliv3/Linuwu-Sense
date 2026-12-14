@@ -73,6 +73,37 @@ class CommandTests(unittest.TestCase):
             self.assertEqual((keyboard / "per_zone_mode").read_text(),
                              ",".join([*colors, value]))
 
+    def test_bad_effect_leaves_controls_untouched(self):
+        limiter = self.sense / "battery_limiter"
+        limiter.write_text("0")
+        controls = ("--fan-speed", "40", "50", "--battery-limiter")
+        valid = [1, 1, 50, 0, 0, 0, 0]
+        for i, limit in enumerate((7, 9, 100, 2, 255, 255, 255)):
+            for value in (-1, limit + 1):
+                with self.subTest(field=i, value=value):
+                    fields = valid.copy()
+                    fields[i] = value
+                    effect = ("--four-zone-mode", *map(str, fields))
+                    args = controls + effect if value < 0 else effect + controls
+                    result = self.run_cli(*args, expected=2)
+                    self.assertIn("--four-zone-mode", result.stderr)
+                    self.assertEqual(self.fans.read_text(), "10,20")
+                    self.assertEqual(limiter.read_text(), "0")
+        for mode in ("3", "4"):
+            self.run_cli(*controls, "--four-zone-mode", mode, "1", "50", "0",
+                         "0", "0", "0", expected=2)
+            self.assertEqual(self.fans.read_text(), "10,20")
+            self.assertEqual(limiter.read_text(), "0")
+
+    def test_effect_boundaries_and_device_failure(self):
+        fields = ("7", "9", "100", "2", "255", "255", "255")
+        self.run_cli("--four-zone-mode", *fields, expected=1)
+        keyboard = self.root / "four_zoned_kb"
+        keyboard.mkdir()
+        for values in (fields, ("0",) * 7, ("3", "0", "100", "1", "0", "0", "0")):
+            self.run_cli("--four-zone-mode", *values)
+            self.assertEqual((keyboard / "four_zone_mode").read_text(), ",".join(values))
+
     def test_help_shows_each_argument_once(self):
         usage = self.run_cli("--help").stdout.split("\n\n")[0]
         usage = " ".join(usage.split())
