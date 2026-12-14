@@ -1,61 +1,182 @@
-"""Run the menu upgrade path without changing the host service or boot files."""
+"""Exercise installer entry points with disposable modules, service and boot files."""
+import os
 from pathlib import Path
-import subprocess
-import tempfile
-import unittest
+
+from test_dkms import InstallerFixture
 
 
-class SetupTests(unittest.TestCase):
-    def run_upgrade(self, failure):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
-        (root / "linuwu_sense.service").touch()
-        (root / "dkms-source.sh").write_text('[[ $1 == check ]]\n')
-        script = Path("setup.sh").read_text().split("# Start the installer")[0]
-        script += """
-failure=$1
-MODULE_NAME=linuwu_sense
-MODULE_VERSION=1.0
-CURRENT_VERSION=1.0
-MODULE_BLACKLIST_FILE=$PWD/blacklist
-MODULE_LOAD_FILE=$PWD/autoload
-if [[ $failure == blacklist ]]; then MODULE_BLACKLIST_FILE=$PWD/missing/blacklist; fi
-if [[ $failure == autoload ]]; then MODULE_LOAD_FILE=$PWD/missing/autoload; fi
-pause() { :; }
-make() { [[ $1 != "$failure" ]]; }
-dkms() { :; }
-lsmod() { echo linuwu_sense; }
-modprobe() { :; }
-systemctl() {
-    echo "$*" >> calls
-    [[ $1 != "$failure" ]]
-}
-perform_install false true
+class SetupTests(InstallerFixture):
+    def setUp(self):
+        super().setUp()
+        self.live_installer()
+        build = self.root / "modules" / os.uname().release / "build"
+        build.mkdir(parents=True)
+        (build / "Makefile").touch()
+        self.active = self.root / "active"
+        self.enabled = self.root / "enabled"
+        for name in ("setup", "install", "uninstall"):
+            script = Path(f"{name}.sh").read_text()
+            script = script.split("# Start the installer" if name == "setup" else "# Run main function")[0]
+            script = script.replace("/etc/", "etc/").replace("/usr/local/", "usr/local/")
+            script += """
+check_root() { :; }
+check_dependencies() { :; }
+backup_existing() { :; }
+setup_permissions() { :; }
+verify_installation() { :; }
+remove_manual_installation() { :; }
+cleanup_user_groups() { :; }
+lsmod() { if [[ -d loaded/linuwu_sense ]]; then echo linuwu_sense; fi; }
 """
-        result = subprocess.run(["bash", "-c", script, "setup.sh", failure],
-                                cwd=root, capture_output=True, text=True)
-        return root, result
+            if name == "setup":
+                script += """
+pause() { :; }
+is_module_installed() { [[ -d loaded/linuwu_sense ]]; }
+get_name_and_version
+case $1 in
+    install) perform_install false false || exit 1 ;;
+    update) perform_install false true || exit 1 ;;
+    remove) uninstall || exit 1 ;;
+esac
+"""
+            else:
+                script += "main\n"
+            (self.root / f"{name}.sh").write_text(script)
+
+    def simulate_update(self):
+        self.register("linuwu_sense")
+        self.bound.mkdir(parents=True)
+        self.active.touch()
+        self.enabled.touch()
+        for path in (self.blacklist, self.autoload, self.unit, self.helper):
+            path.write_text("original")
 
     def test_partial_upgrades_fail(self):
         for failure in ("install-state", "daemon-reload", "enable", "start",
                         "is-active", "blacklist", "autoload"):
             with self.subTest(failure=failure):
-                root, result = self.run_upgrade(failure)
-                self.assertNotEqual(result.returncode, 0)
+                fault = self.root / f"fault-{failure}"
+                fault.touch()
+                if failure in ("blacklist", "autoload"):
+                    getattr(self, failure).parent.rmdir()
+                result = self.execute("bash", "setup.sh", "update", success=False)
                 self.assertNotIn("successfully", result.stdout)
-                self.assertIn({"install-state": "service files", "is-active": "not active"}
-                              .get(failure, failure), result.stderr)
-                self.assertFalse((root / "autoload").exists())
-                self.assertEqual((root / "blacklist").exists(), failure == "autoload")
+                self.assertIn({"install-state": "service files", "is-active": "not active",
+                               "autoload": "modules-load.d"}.get(failure, failure), result.stderr)
+                for path in (self.blacklist, self.autoload, self.unit, self.helper,
+                             self.driver, self.active, self.enabled):
+                    self.assertFalse(path.exists(), path)
                 if failure == "enable":
-                    self.assertNotIn("start ", (root / "calls").read_text())
-                if failure == "autoload":
-                    self.assertIn("blacklist was updated", result.stderr)
+                    self.assertNotIn("start ", self.log.read_text())
+                if failure in ("blacklist", "autoload"):
+                    getattr(self, failure).parent.mkdir()
+                self.log.unlink()
+                fault.unlink()
 
-    def test_complete_upgrade(self):
-        root, result = self.run_upgrade("none")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("DKMS installation completed successfully", result.stdout)
-        self.assertEqual((root / "blacklist").read_text(), "blacklist acer_wmi\n")
-        self.assertEqual((root / "autoload").read_text(), "linuwu_sense\n")
+    def test_install_update_and_repeat_removal(self):
+        for install, update, remove in (
+                (("make", "install"), ("make", "install"), ("make", "uninstall")),
+                (("bash", "install.sh"), ("bash", "install.sh"), ("bash", "uninstall.sh")),
+                (("bash", "setup.sh", "install"), ("bash", "setup.sh", "update"),
+                 ("bash", "setup.sh", "remove"))):
+            with self.subTest(entry=install):
+                for command in (install, update):
+                    self.execute(*command)
+                    self.assertTrue(self.bound.is_dir())
+                    self.assertTrue(self.active.exists())
+                    self.assertTrue(self.enabled.exists())
+                    self.assertEqual(self.blacklist.read_text(), "blacklist acer_wmi\n")
+                    self.assertEqual(self.autoload.read_text(), "linuwu_sense\n")
+                for _ in range(2):
+                    self.execute(*remove)
+                    for path in (self.driver, self.active, self.enabled, self.current,
+                                 self.blacklist, self.autoload, self.unit, self.helper):
+                        self.assertFalse(path.exists(), path)
+                    self.assertTrue(self.stock.is_dir())
+
+    def test_stop_and_save_failures_leave_driver_and_files_intact(self):
+        self.simulate_update()
+        for failure in ("stop", "save"):
+            fault = self.root / f"fault-{failure}"
+            fault.touch()
+            for command in (("make", "install"), ("bash", "install.sh"), ("bash", "setup.sh", "update"),
+                            ("make", "uninstall"), ("bash", "uninstall.sh"), ("bash", "setup.sh", "remove")):
+                with self.subTest(failure=failure, entry=command):
+                    self.active.touch()
+                    (self.root / "failed").unlink(missing_ok=True)
+                    self.execute(*command, success=False)
+                    log = self.log.read_text()
+                    self.assertIn("stop linuwu_sense.service", log)
+                    for action in ("rmmod", "start ", "disable ", "install-state", "dkms-remove"):
+                        self.assertNotIn(action, log)
+                    self.assertTrue(self.bound.is_dir())
+                    self.assertTrue(self.current.exists())
+                    for path in (self.blacklist, self.autoload, self.unit, self.helper):
+                        self.assertEqual(path.read_text(), "original")
+                    self.log.unlink()
+            fault.unlink()
+
+    def test_busy_module_aborts_menu_update_and_all_removals(self):
+        self.simulate_update()
+        (self.root / "busy").touch()
+        for command in (("bash", "setup.sh", "update"), ("bash", "setup.sh", "remove"),
+                        ("bash", "uninstall.sh"), ("make", "uninstall")):
+            with self.subTest(entry=command):
+                result = self.execute(*command, success=False)
+                self.assertIn("Could not unload", result.stderr)
+                self.assertNotIn("completed successfully", result.stdout)
+                self.assertTrue(self.active.exists())
+                self.assertTrue(self.enabled.exists())
+                self.assertTrue(self.current.exists())
+                self.assertTrue(self.bound.is_dir())
+                self.assertNotIn("dkms-remove", self.log.read_text())
+                self.assertEqual(self.blacklist.read_text(), "original")
+
+    def test_unbound_module_restores_stock_before_committing_boot_files(self):
+        self.stock.mkdir(parents=True)
+        (self.root / "unbound").touch()
+        result = self.execute("bash", "setup.sh", "update", success=False)
+        self.assertIn("bind", result.stderr)
+        self.assertTrue(self.stock.is_dir())
+        for path in (self.driver, self.blacklist, self.autoload, self.unit, self.helper):
+            self.assertFalse(path.exists())
+
+    def test_failed_stock_load_aborts_removal_and_restores_service(self):
+        self.simulate_update()
+        (self.root / "fault-load-acer_wmi").touch()
+        self.execute("bash", "setup.sh", "remove", success=False)
+        for path in (self.bound, self.active, self.enabled, self.current):
+            self.assertTrue(path.exists(), path)
+        for path in (self.blacklist, self.autoload, self.unit, self.helper):
+            self.assertEqual(path.read_text(), "original")
+
+    def test_failed_boot_write_restores_running_service_and_files(self):
+        self.simulate_update()
+        self.autoload.unlink()
+        self.autoload.parent.rmdir()
+        self.execute("make", "install", success=False)
+        for path in (self.bound, self.active, self.enabled):
+            self.assertTrue(path.exists(), path)
+        for path in (self.blacklist, self.unit, self.helper):
+            self.assertEqual(path.read_text(), "original")
+        self.assertFalse(self.autoload.exists())
+
+    def test_legacy_stop_unloads_module_and_rollback_restores_service(self):
+        self.simulate_update()
+        (self.root / "legacy").touch()
+        (self.root / "fault-install-state").touch()
+        self.execute("bash", "./activate-driver.sh", success=False)
+        self.assertTrue(self.bound.is_dir())
+        self.assertTrue(self.active.exists())
+        self.assertTrue(self.enabled.exists())
+        for path in (self.blacklist, self.autoload, self.unit, self.helper):
+            self.assertEqual(path.read_text(), "original")
+
+    def test_incomplete_rollback_reports_missing_driver_and_avoids_stale_restore(self):
+        self.simulate_update()
+        (self.root / "fault-load-linuwu_sense").touch()
+        result = self.execute("bash", "./activate-driver.sh", success=False)
+        self.assertIn("incomplete", result.stderr)
+        self.assertFalse(self.active.exists())
+        self.assertTrue(self.stock.exists())
+        self.assertEqual(self.blacklist.read_text(), "original")

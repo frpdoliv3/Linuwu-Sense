@@ -13,9 +13,8 @@ class KernelSelectionTests(unittest.TestCase):
         for args in ([], ["KVER=" + release]):
             plan = self.plan(*args)
             self.assertEqual(plan.returncode, 0, plan.stderr)
-            self.assertLess(plan.stdout.index("dkms install"), plan.stdout.index("activate-driver.sh"))
-            for action in ("build", "install"):
-                self.assertIn(f"dkms {action} -m linuwu_sense -v 1.0 -k {release}", plan.stdout)
+            self.assertIn(f"/lib/modules/{release}/build/Makefile", plan.stdout)
+            self.assertLess(plan.stdout.index("dkms-source.sh install"), plan.stdout.index("activate-driver.sh"))
 
     def test_other_kernel_stops_before_live_changes(self):
         plan = self.plan("KVER=other-release")

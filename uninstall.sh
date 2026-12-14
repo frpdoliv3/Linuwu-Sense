@@ -45,55 +45,13 @@ check_root() {
     fi
 }
 
-# Function to stop and disable service
-stop_service() {
-    print_status "Stopping and disabling systemd service..."
-    
-    if systemctl is-active --quiet "$SERVICE_NAME"; then
-        systemctl stop "$SERVICE_NAME"
-        print_status "Service stopped"
-    fi
-    
-    if systemctl is-enabled --quiet "$SERVICE_NAME"; then
-        systemctl disable "$SERVICE_NAME"
-        print_status "Service disabled"
-    fi
-    
-    print_success "Service management completed"
-}
-
-# Function to unload modules
-unload_modules() {
-    print_status "Unloading modules..."
-    
-    # Unload linuwu_sense if loaded
-    if lsmod | grep -q "$MODULE_NAME"; then
-        modprobe -r "$MODULE_NAME" 2>/dev/null || true
-        print_status "Unloaded $MODULE_NAME module"
-    fi
-    
-    # Reload acer_wmi if it was blacklisted
-    if [ -f "/etc/modprobe.d/blacklist-acer_wmi.conf" ]; then
-        modprobe acer_wmi 2>/dev/null || true
-        print_status "Reloaded acer_wmi module"
-    fi
-    
-    print_success "Module unloading completed"
-}
-
 # Function to remove DKMS installation
 remove_dkms() {
     print_status "Removing DKMS installation..."
     
-    if bash ./dkms-source.sh registered; then
-        make dkms-remove
-        print_success "DKMS installation removed"
-    elif [[ $? == 1 ]]; then
-        print_warning "No DKMS installation found"
-    else
-        print_error "Unable to verify DKMS registrations"
-        return 1
-    fi
+    # A failed registration can leave only the migration record.
+    make dkms-remove || return 1
+    print_success "DKMS installation removed"
 }
 
 # Function to remove manual installation
@@ -230,8 +188,7 @@ main() {
     
     check_root
     bash ./dkms-source.sh check-remove
-    stop_service
-    unload_modules
+    bash ./activate-driver.sh remove
     remove_dkms
     remove_manual_installation
     remove_config_files

@@ -12,9 +12,7 @@ SCRIPT_VERSION="0.1.0"
 SERVICE_DIR="/etc/systemd/system"
 SERVICE_NAME="linuwu_sense.service"
 MODULE_BLACKLIST_FILE="/etc/modprobe.d/blacklist-acer_wmi.conf"
-MODULE_BLACKLIST="acer_wmi"
 MODULE_LOAD_FILE="/etc/modules-load.d/linuwu_sense.conf"
-MODULE_LOAD="linuwu_sense"
 
 # These are set during runtime
 MODULE_NAME=""
@@ -137,7 +135,7 @@ legacy_uninstall() {
       # Check if make is installed
       if is_command_available make; then
         echo -e "Removing legacy driver..."
-        make uninstall || true
+        make uninstall || return 1
         echo ""
         echo -e "${GREEN}Legacy installation cleanup completed.${NC}"
         LEGACY="Not found"
@@ -152,33 +150,24 @@ legacy_uninstall() {
 
 # Function to perform comprehensive cleanup for uninstall/reinstall
 uninstall() {
-  local array
-  local is_loaded
-  local exit_code
+  local array artifact
 
-  if [ "${CURRENT_VERSION}" == "None" ]; then
-    echo -e "${YELLOW}There is no current installation, skipping...${NC}"
+  if bash ./dkms-source.sh registered; then
+    CURRENT_VERSION="${MODULE_VERSION}"
+  elif [[ $? == 1 ]]; then
+    # Also cancel an interrupted migration with no remaining registration.
+    make dkms-remove || return 1
+    CURRENT_VERSION="None"
     return 0
+  else
+    return 1
   fi
   echo -e "${YELLOW}Performing uninstall...${NC}"
 
-  bash ./dkms-source.sh check-remove || return 1
-
-  # Stop and disable current daemon service
-  if systemctl is-active --quiet ${SERVICE_NAME} 2>/dev/null; then
-    echo "Stopping current daemon service..."
-    systemctl stop ${SERVICE_NAME}
-  fi
-
-  if systemctl is-enabled --quiet ${SERVICE_NAME} 2>/dev/null; then
-    echo "Disabling current daemon service..."
-    systemctl disable ${SERVICE_NAME}
-  fi
+  bash ./activate-driver.sh remove || return 1
 
   # Uninstall DKMS drivers
-  make dkms-remove && exit_code=0 || exit_code=$?
-
-  if [ $exit_code -ne 0 ]; then
+  if ! make dkms-remove; then
     echo -e "${RED}Error: Failed to uninstall DKMS drivers!${NC}"
     return 1
   fi
@@ -194,28 +183,18 @@ uninstall() {
   echo "Removing current installation files..."
   for artifact in "${array[@]}"; do
     echo "Removing: ${artifact}"
-    [ -e "${artifact}" ] && rm -rf "${artifact}" || true
+    rm -f -- "${artifact}" || return 1
   done
 
-  # Final systemd daemon reload
-  systemctl daemon-reload
-
-  # Load stock driber
-  lsmod | grep -q "${MODULE_LOAD}" && is_loaded=0 || is_loaded=1
-  if [ $is_loaded -eq 0 ]; then
-    modprobe -r "${MODULE_LOAD}" || true
-  fi
-  [ -n "{MODULE_BLACKLIST}" ] && modprobe "${MODULE_BLACKLIST}" || true
+  systemctl daemon-reload || return 1
 
   echo ""
-  echo -e "${GREEN}Uninstalll completed successfully.${NC}"
+  echo -e "${GREEN}Uninstall completed successfully.${NC}"
   CURRENT_VERSION="None"
   return 0
 }
 
 install_drivers() {
-  local is_loaded
-
   if [[ $CURRENT_VERSION == None ]] && is_module_installed "${MODULE_NAME}"; then
     echo -e "${RED}An existing driver was found, please uninstall it first.${NC}"
     return 1
@@ -223,9 +202,8 @@ install_drivers() {
 
   echo -e "${YELLOW}Installing DKMS drivers...${NC}"
 
-  make dkms-add || return 1
+  bash ./dkms-source.sh install || return 1
   CURRENT_VERSION="${MODULE_VERSION}"
-  dkms install -m "${MODULE_NAME}" -v "${MODULE_VERSION}" || return 1
 
   echo ""
   echo -e "${RED}****             ATTENTION!!!            ****${NC}"
@@ -237,69 +215,10 @@ install_drivers() {
   echo ""
   pause
 
-  if systemctl is-active --quiet "$SERVICE_NAME"; then
-    systemctl stop "$SERVICE_NAME" || return 1
-  fi
-  if lsmod | grep -q "${MODULE_LOAD}"; then
-    modprobe -r "${MODULE_LOAD}" || return 1
-  fi
-  modprobe -r "${MODULE_BLACKLIST}" || true
-  modprobe "${MODULE_LOAD}" || true
-  lsmod | grep -q "${MODULE_LOAD}" && is_loaded=0 || is_loaded=1
-
-  if [ $is_loaded -ne 0 ]; then
-    echo -e "${RED}Error: Failed to load DKMS drivers!${NC}"
-    return 1
-  fi
-
-  if ! install_service; then
-    echo "Driver loaded. Service setup is incomplete and boot files have not been updated." >&2
-    return 1
-  fi
-
-  if ! echo "blacklist ${MODULE_BLACKLIST}" > "${MODULE_BLACKLIST_FILE}"; then
-    echo "Failed to write ${MODULE_BLACKLIST_FILE}. The driver and service are running." >&2
-    return 1
-  fi
-  if ! echo "${MODULE_LOAD}" > "${MODULE_LOAD_FILE}"; then
-    echo "Failed to write ${MODULE_LOAD_FILE}. The service is running and ${MODULE_BLACKLIST_FILE} was updated." >&2
-    return 1
-  fi
+  bash ./activate-driver.sh || return 1
 
   echo ""
   echo -e "${GREEN}DKMS drivers installed successfully!${NC}"
-  return 0
-}
-
-install_service() {
-  echo -e "${YELLOW}Installing service...${NC}"
-
-  if [ ! -f "${SERVICE_NAME}" ]; then
-    echo -e "${RED}Error: service file not found!${NC}"
-    return 1
-  fi
-
-  if ! make install-state; then
-    echo "Failed to install state service files." >&2
-    return 1
-  fi
-  if ! systemctl daemon-reload; then
-    echo "systemctl daemon-reload failed after installing service files." >&2
-    return 1
-  fi
-  if ! systemctl enable "${SERVICE_NAME}"; then
-    echo "systemctl enable ${SERVICE_NAME} failed after installing service files." >&2
-    return 1
-  fi
-  if ! systemctl start "${SERVICE_NAME}"; then
-    echo "systemctl start ${SERVICE_NAME} failed. The service is enabled." >&2
-    return 1
-  fi
-
-  if ! systemctl is-active --quiet "${SERVICE_NAME}"; then
-    echo "${SERVICE_NAME} is enabled but is not active. Check systemctl status ${SERVICE_NAME}." >&2
-    return 1
-  fi
   return 0
 }
 
@@ -326,7 +245,7 @@ perform_install() {
 
   bash ./dkms-source.sh check || return 1
 
-  # Keep the DKMS registrations until dkms-add has recorded their kernels.
+  # Keep the DKMS registrations until the installer has recorded their kernels.
   if [ "$is_update" = true ]; then
     result=0
   else
@@ -425,7 +344,7 @@ main_menu() {
         ;;
       3)
         echo -e "${BLUE}Starting reinstallation/update...${NC}"
-        perform_install false true
+        perform_install false true || true
         ;;
       4)
         echo -e "${BLUE}Checking service status...${NC}"

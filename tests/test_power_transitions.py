@@ -120,6 +120,62 @@ class PowerTransitions(unittest.TestCase):
                 self.check_active("20,30,6" if on_ac else "70,80,5")
                 self.check_stop(expected)
 
+    def test_writes_before_supply_event_change_only_the_new_slot(self):
+        for on_ac in (False, True):
+            for change in ("profile", "fans", "both"):
+                with self.subTest(on_ac=on_ac, change=change):
+                    self.start(not on_ac)
+                    self.driver.set_supply(on_ac)
+                    expected = PROFILES.copy()
+                    index = 3 if on_ac else 0
+                    if change != "fans":
+                        self.assertEqual(self.driver.set_profile(1), 0)
+                        expected[index + 2] = 1
+                    if change != "profile":
+                        self.assertGreater(self.driver.set_fans(b"45,55"), 0)
+                        expected[index:index + 2] = [45, 55]
+                    self.check_stop(expected)
+                    self.driver.transition(on_ac, 0, 0, 0)
+                    self.check_active(",".join(map(str, expected[index:index + 3])))
+                    self.assertEqual(self.driver.transition(on_ac, 0, 0, 0), 0)
+                    self.driver.transition(not on_ac, 0, 0, 0)
+                    self.check_active("20,30,6" if on_ac else "70,80,5")
+                    self.check_stop(expected)
+
+    def test_manual_changes_survive_failed_capture(self):
+        for on_ac, profile in ((True, 4), (False, 1)):
+            self.start(on_ac)
+            self.assertEqual(self.driver.set_profile(profile), 0)
+            self.assertGreater(self.driver.set_fans(b"45,55"), 0)
+            self.driver.transition(not on_ac, 1, 0, 0)
+            self.driver.transition(on_ac, 0, 0, 0)
+            self.check_active(f"45,55,{profile}")
+            self.check_stop([20, 30, 6, 45, 55, 4] if on_ac else [45, 55, 1, 70, 80, 5])
+
+    def test_pending_retry_and_another_early_write(self):
+        self.start(True)
+        self.driver.transition(False, 0, 1, 0)
+        self.assertGreater(self.driver.set_fans(b"35,40"), 0)
+        self.driver.set_supply(True)
+        self.assertEqual(self.driver.set_profile(4), 0)
+        self.driver.transition(True, 0, 0, 0)
+        self.check_active("70,80,4")
+        self.check_stop([35, 40, 6, 70, 80, 4])
+
+    def test_notify_once_across_partial_apply_and_retry(self):
+        self.start(True)
+        self.driver.take_notifications()
+        self.driver.transition(False, 0, 0, 1)
+        self.check_active("0,0,6")
+        self.driver.transition(False, 0, 0, 0)
+        self.check_active("20,30,6")
+        self.assertEqual(self.driver.take_notifications(), 1)
+        self.driver.transition(True, 0, 0, 1)
+        self.assertEqual(self.driver.take_notifications(), 0)  # full rollback
+        self.driver.transition(True, 0, 2, 1)  # failed thermal rollback
+        self.driver.transition(True, 0, 0, 0)
+        self.assertEqual(self.driver.take_notifications(), 1)
+
     def test_one_snapshot_even_if_firmware_read_fails(self):
         for on_ac in (False, True):
             for failed_read in (1, 2):
@@ -287,8 +343,10 @@ class PowerTransitions(unittest.TestCase):
             with self.subTest(rollback_fails=rollback_fails):
                 self.start(True)
                 self.assertGreater(self.driver.set_fans(b"60,65"), 0)
+                self.driver.take_notifications()
                 self.driver.inject_failures(2 if rollback_fails else 0, 1)
                 self.assertEqual(self.driver.store(target), -errno.EIO)
+                self.assertEqual(self.driver.take_notifications(), int(rollback_fails))
                 self.driver.inject_failures(0, 0)
                 self.check_active("0,0,4" if rollback_fails else "60,65,5")
                 self.check_stop([20, 30, 6, 60, 65, 5])

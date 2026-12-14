@@ -3502,7 +3502,7 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
   * apply, the live settings still belong to the previous supply. */
  static int active_supply;
 
- /* Under power_state_lock, a failed switch leaves the hardware unsuitable
+ /* Under power_state_lock, a partial change leaves the hardware unsuitable
   * for capture. Only explicit changes may update the pending target. */
  static struct acer_predator_state *pending_power_state;
 
@@ -3511,18 +3511,32 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
      return on_ac ? &current_states.ac_state : &current_states.battery_state;
  }
 
+ /* The supply reading can precede its WMI event. A successful manual write
+  * already belongs to that supply, but the other fields can still belong to
+  * the previous one. Defer whole-state capture until a complete apply. */
+ static struct acer_predator_state *manual_power_state(bool on_ac)
+ {
+     struct acer_predator_state *state = power_state_for(on_ac);
+
+     if (pending_power_state || active_supply != on_ac)
+         pending_power_state = state;
+     return state;
+ }
+
  static void remember_profile_change(bool on_ac, int id)
  {
-     if (pending_power_state != power_state_for(on_ac))
-         return;
-     pending_power_state->thermal_profile = id;
+     struct acer_predator_state *state = manual_power_state(on_ac);
+
+     state->thermal_profile = id;
      /* Selecting Quiet or Eco also explicitly restores automatic fans. */
      if (id == ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET ||
          id == ACER_PREDATOR_V4_THERMAL_PROFILE_ECO) {
-         pending_power_state->cpu_fan_speed = 0;
-         pending_power_state->gpu_fan_speed = 0;
+         state->cpu_fan_speed = 0;
+         state->gpu_fan_speed = 0;
      }
  }
+
+ static bool power_profiles_available(void);
 
  static ssize_t predator_fan_speed_store(struct device *dev,
                                              struct device_attribute *attr,
@@ -3533,6 +3547,7 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
      int values[ARRAY_SIZE(limits)];
      char input[9];
      acpi_status status;
+     int on_ac = -1;
 
      if (acer_copy_record(input, sizeof(input), buf, count) ||
          acer_parse_fields(input, values, limits, ARRAY_SIZE(limits)))
@@ -3540,13 +3555,18 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
 
      t_cpu_fan_speed = values[0];
      t_gpu_fan_speed = values[1];
+     if (power_profiles_available())
+         on_ac = acer_is_on_ac_power();
      status = acer_set_fan_speed(t_cpu_fan_speed, t_gpu_fan_speed);
      if(ACPI_FAILURE(status)){
          return -ENODEV;
      }
-     if (pending_power_state) {
-         pending_power_state->cpu_fan_speed = t_cpu_fan_speed;
-         pending_power_state->gpu_fan_speed = t_gpu_fan_speed;
+     if (on_ac >= 0 || pending_power_state) {
+         struct acer_predator_state *state = on_ac >= 0 ?
+             manual_power_state(on_ac) : pending_power_state;
+
+         state->cpu_fan_speed = t_cpu_fan_speed;
+         state->gpu_fan_speed = t_gpu_fan_speed;
      }
  
      return count;
@@ -3628,7 +3648,7 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
  }
 
  static int apply_power_state(const struct acer_predator_state *state, bool on_ac,
-                              const struct acer_predator_state *old)
+                              const struct acer_predator_state *old, bool *changed)
  {
      int err;
 
@@ -3637,12 +3657,19 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
      err = write_thermal_profile(state->thermal_profile);
      if (err)
          return err;
+     /* A fan failure can leave the new thermal profile live. A later retry
+      * will already see it, so report the change on this attempt. */
+     if (changed)
+         *changed = !old || old->thermal_profile != state->thermal_profile;
      if (ACPI_FAILURE(acer_set_fan_speed(state->cpu_fan_speed, state->gpu_fan_speed))) {
          /* A power change may have made the previous profile illegal. */
          if (old && valid_power_state(old, on_ac) &&
-             !write_thermal_profile(old->thermal_profile) &&
-             ACPI_SUCCESS(acer_set_fan_speed(old->cpu_fan_speed, old->gpu_fan_speed)))
-             return -EIO;
+             !write_thermal_profile(old->thermal_profile)) {
+             if (changed)
+                 *changed = false;
+             if (ACPI_SUCCESS(acer_set_fan_speed(old->cpu_fan_speed, old->gpu_fan_speed)))
+                 return -EIO;
+         }
          /* A fallback fan command cannot restore a coherent triplet.
           * Preserve the last known settings until a complete apply. */
          if (!pending_power_state && old && active_supply >= 0 &&
@@ -3672,7 +3699,7 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
          err = read_power_state(&old);
          if (err)
              return err;
-         err = apply_power_state(&target, on_ac, &old);
+         err = apply_power_state(&target, on_ac, &old, NULL);
      } else {
          err = write_thermal_profile(id);
          if (!err && !quirks->ec_mmio_profile && id != acer_predator_v4_max_perf)
@@ -3694,7 +3721,7 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
  static void acer_power_changed(bool on_ac)
  {
      struct acer_predator_state old;
-     bool changed;
+     bool changed = false;
      int err;
 
      if (!power_profiles_available())
@@ -3708,16 +3735,15 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
            capture_power_state(active_supply, &old);
      if (err)
          pr_warn("Could not capture previous power profile: %d\n", err);
-     changed = err || old.thermal_profile != power_state_for(on_ac)->thermal_profile;
      /* A missing rollback snapshot must not block switching off Turbo. */
-     err = apply_power_state(power_state_for(on_ac), on_ac, err ? NULL : &old);
+     err = apply_power_state(power_state_for(on_ac), on_ac, err ? NULL : &old, &changed);
      pending_power_state = err ? power_state_for(on_ac) : NULL;
      if (!err)
          active_supply = on_ac;
      mutex_unlock(&power_state_lock);
      if (err)
          pr_warn("Could not restore power profile: %d\n", err);
-     else if (changed)
+     if (changed)
          notify_profile_change();
  }
 
@@ -3752,6 +3778,7 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
      struct acer_predator_state old;
      static const u8 limits[] = { 100, 100, 6, 100, 100, 6 };
      int values[ARRAY_SIZE(limits)], on_ac, err;
+     bool changed = false;
      char input[32];
 
      if (acer_copy_record(input, sizeof(input), buf, count) ||
@@ -3772,15 +3799,17 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
          if (err)
              return err;
          target = on_ac ? &next.ac_state : &next.battery_state;
-         err = apply_power_state(target, on_ac, &old);
-         if (err)
-             return err;
-         current_states = next;
-         active_supply = on_ac;
-         pending_power_state = NULL;
+         err = apply_power_state(target, on_ac, &old, &changed);
+         if (!err) {
+             current_states = next;
+             active_supply = on_ac;
+             pending_power_state = NULL;
+         }
      }
-     if (old.thermal_profile != target->thermal_profile)
+     if (changed)
          notify_profile_change();
+     if (err)
+         return err;
      return count;
  }
  static DEVICE_ATTR_ADMIN_RW(power_profiles);

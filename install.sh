@@ -95,6 +95,9 @@ backup_existing() {
             print_error "Installation aborted"
             exit 1
         fi
+        # A registered DKMS build can use the same path as a manual
+        # installation. Leave it in place for the migration snapshot.
+        return 0
     elif [[ $? != 1 ]]; then
         print_error "Unable to verify DKMS registrations"
         exit 1
@@ -118,25 +121,9 @@ backup_existing() {
 install_dkms_module() {
     print_status "Installing DKMS module..."
     
-    # Build and install module
-    dkms build "$PACKAGE_NAME/$PACKAGE_VERSION"
-    dkms install "$PACKAGE_NAME/$PACKAGE_VERSION"
+    bash ./dkms-source.sh install
     
     print_success "DKMS module installed successfully"
-}
-
-# Function to setup systemd service
-setup_systemd_service() {
-    print_status "Setting up systemd service..."
-    
-    make install-state
-    
-    # Reload systemd and enable service
-    systemctl daemon-reload
-    systemctl enable "$SERVICE_NAME"
-    systemctl start "$SERVICE_NAME"
-    
-    print_success "Systemd service configured"
 }
 
 # Function to setup user permissions
@@ -271,10 +258,8 @@ main() {
     check_dependencies
     bash ./dkms-source.sh check
     backup_existing
-    make dkms-add
     install_dkms_module
     bash ./activate-driver.sh
-    setup_systemd_service
     setup_permissions
     verify_installation
     display_post_install_info
