@@ -154,6 +154,11 @@ int set_profile(int id)
     return acer_predator_v4_platform_profile_set(NULL, acer_profile_option(id));
 }
 
+void set_cycling(int enabled)
+{
+    cycle_gaming_thermal_profile = enabled;
+}
+
 int hotkey(void)
 {
     return acer_thermal_profile_change();
