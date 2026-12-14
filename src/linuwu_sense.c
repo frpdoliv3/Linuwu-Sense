@@ -3694,9 +3694,18 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
      return err;
  }
 
+ /* WMI events are drained before removal. The managed sysfs group is
+  * released before the profile device registered earlier in probe. */
+ static void notify_profile_change(void)
+ {
+     if (!IS_ERR_OR_NULL(platform_profile_device))
+         platform_profile_notify(platform_profile_device);
+ }
+
  static void acer_power_changed(bool on_ac)
  {
      struct acer_predator_state old;
+     bool changed;
      int err;
 
      if (!power_profiles_available())
@@ -3710,6 +3719,7 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
            capture_power_state(active_supply, &old);
      if (err)
          pr_warn("Could not capture previous power profile: %d\n", err);
+     changed = err || old.thermal_profile != power_state_for(on_ac)->thermal_profile;
      /* A missing rollback snapshot must not block switching off Turbo. */
      err = apply_power_state(power_state_for(on_ac), on_ac, err ? NULL : &old);
      pending_power_state = err ? power_state_for(on_ac) : NULL;
@@ -3718,6 +3728,8 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
      mutex_unlock(&power_state_lock);
      if (err)
          pr_warn("Could not restore power profile: %d\n", err);
+     else if (changed)
+         notify_profile_change();
  }
 
  static ssize_t power_profiles_show(struct device *dev, struct device_attribute *attr,
@@ -3747,6 +3759,7 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
                                      const char *buf, size_t count)
  {
      struct power_states next;
+     const struct acer_predator_state *target;
      struct acer_predator_state old;
      static const u8 limits[] = { 100, 100, 6, 100, 100, 6 };
      int values[ARRAY_SIZE(limits)], on_ac, err;
@@ -3761,20 +3774,24 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
          !valid_power_state(&next.ac_state, true))
          return -EINVAL;
 
-     guard(mutex)(&power_state_lock);
-     on_ac = acer_is_on_ac_power();
-     if (on_ac < 0)
-         return on_ac;
-     err = read_power_state(&old);
-     if (err)
-         return err;
-     err = apply_power_state(on_ac ? &next.ac_state : &next.battery_state,
-                             on_ac, &old);
-     if (err)
-         return err;
-     current_states = next;
-     active_supply = on_ac;
-     pending_power_state = NULL;
+     {
+         guard(mutex)(&power_state_lock);
+         on_ac = acer_is_on_ac_power();
+         if (on_ac < 0)
+             return on_ac;
+         err = read_power_state(&old);
+         if (err)
+             return err;
+         target = on_ac ? &next.ac_state : &next.battery_state;
+         err = apply_power_state(target, on_ac, &old);
+         if (err)
+             return err;
+         current_states = next;
+         active_supply = on_ac;
+         pending_power_state = NULL;
+     }
+     if (old.thermal_profile != target->thermal_profile)
+         notify_profile_change();
      return count;
  }
  static DEVICE_ATTR_ADMIN_RW(power_profiles);

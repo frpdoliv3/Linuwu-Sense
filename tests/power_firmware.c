@@ -13,9 +13,28 @@ typedef uint64_t u64;
 typedef int acpi_status;
 struct device;
 struct device_attribute;
-#define guard(type) mutex_lock
-#define mutex_lock(lock) ((void)0)
-#define mutex_unlock(lock) ((void)0)
+static int power_state_lock, fan_lock, notifications;
+static struct device *platform_profile_device = (struct device *)&notifications;
+#define IS_ERR_OR_NULL(p) (!(p))
+#define mutex_lock(lock) (++*(lock))
+#define mutex_unlock(lock) (--*(lock))
+static void unlock_guard(int **lock) { mutex_unlock(*lock); }
+#define guard(type) int *held __attribute__((cleanup(unlock_guard))) = lock_guard
+static int *lock_guard(int *lock) { mutex_lock(lock); return lock; }
+
+static void platform_profile_notify(struct device *device)
+{
+    if (power_state_lock || !device)
+        abort();
+    notifications++;
+}
+
+int take_notifications(void)
+{
+    int count = notifications;
+    notifications = 0;
+    return count;
+}
 #define pr_warn(...) ((void)0)
 #define pr_err(...) ((void)0)
 #define pr_info(...) ((void)0)
