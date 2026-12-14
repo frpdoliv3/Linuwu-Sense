@@ -258,6 +258,42 @@ exec ./working-dkms "$@"
         self.assertIn("sudo dkms install -m linuwu_sense -v 1.0 -k 6.11-failed", result.stderr)
         self.assertTrue((self.db / "linuwu_sense/kernel-6.12-fallback-x86_64").is_dir())
 
+    def uninstall_stubs(self, state="not-found", fail_stop=False, failed_save=False):
+        self.stub("sudo", f"""echo "$*" >> privileged
+case "$1 $2" in
+    "systemctl show") echo {state} ;;
+    "systemctl stop") exit {int(fail_stop)} ;;
+    "systemctl is-failed") exit {int(not failed_save)} ;;
+    "make dkms-remove") exec "$@" ;;
+esac
+""")
+        return self.root / "privileged"
+
+    def test_uninstall_without_unit_is_repeatable(self):
+        old = self.register("linuwu-sense")
+        log = self.uninstall_stubs()
+        for _ in range(2):
+            self.execute("make", "uninstall")
+            self.assertFalse(old.exists())
+            self.assertNotIn("systemctl stop", log.read_text())
+            self.assertNotIn("systemctl disable", log.read_text())
+
+    def test_uninstall_inactive_unit_and_failed_stop(self):
+        old = self.register("linuwu-sense")
+        log = self.uninstall_stubs("loaded", fail_stop=True)
+        self.execute("make", "uninstall", success=False)
+        self.assertTrue(old.exists())
+        self.assertNotIn("systemctl disable", log.read_text())
+        self.assertNotIn("rm -f", log.read_text())
+        self.uninstall_stubs("loaded", failed_save=True)
+        self.execute("make", "uninstall", success=False)
+        self.assertTrue(old.exists())
+        self.assertNotIn("systemctl disable", log.read_text())
+        self.uninstall_stubs("loaded")
+        self.execute("make", "uninstall")
+        self.assertIn("systemctl disable", log.read_text())
+        self.assertFalse(old.exists())
+
     def test_remove_old_name(self):
         old = self.register("linuwu-sense", "1.0.0")
         self.execute("make", "dkms-remove")
