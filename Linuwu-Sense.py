@@ -29,6 +29,21 @@ PREDATOR_SENSE_PATH = "/sys/module/linuwu_sense/drivers/platform:acer-wmi/acer-w
 NITRO_SENSE_PATH = "/sys/module/linuwu_sense/drivers/platform:acer-wmi/acer-wmi/nitro_sense"
 FOUR_ZONED_KB_PATH = "/sys/module/linuwu_sense/drivers/platform:acer-wmi/acer-wmi/four_zoned_kb"
 
+LIGHTING_MODES = ("four_zone_mode", "per_zone_mode")
+
+
+def select_lighting(profile):
+    """Choose one lighting control before any part of a profile is applied."""
+    modes = [key for key in LIGHTING_MODES if key in profile]
+    if "active_mode" in profile:
+        if profile["active_mode"] not in modes:
+            raise ValueError("Missing or invalid active lighting mode")
+        return profile["active_mode"]
+    if len(modes) > 1:
+        raise ValueError("Ambiguous lighting profile. Remove the inactive mode or set active_mode")
+    return modes[0] if modes else None
+
+
 class LinuwuSenseController:
     """Main controller class for Linuwu-Sense module."""
     
@@ -86,7 +101,7 @@ class LinuwuSenseController:
         except (FileNotFoundError, PermissionError, OSError):
             return False
     
-    def get_status(self) -> Dict[str, Any]:
+    def get_status(self, *, for_profile=False) -> Dict[str, Any]:
         """Get current status of all available controls."""
         status = {}
         
@@ -125,16 +140,15 @@ class LinuwuSenseController:
         if usb_charging is not None:
             status['usb_charging'] = usb_charging
         
-        # RGB keyboard controls
+        # The last lighting write selects the mode, so never replay both.
         if self.four_zone_path:
-            four_zone_mode = self._read_four_zone_sysfs('four_zone_mode')
-            if four_zone_mode:
-                status['four_zone_mode'] = four_zone_mode
-            
-            per_zone_mode = self._read_four_zone_sysfs('per_zone_mode')
-            if per_zone_mode:
-                status['per_zone_mode'] = per_zone_mode
-        
+            mode = self._read_four_zone_sysfs("active_mode")
+            value = self._read_four_zone_sysfs(mode) if mode in LIGHTING_MODES else None
+            if value and mode == self._read_four_zone_sysfs("active_mode"):
+                status[mode] = value
+            elif for_profile:
+                status["error"] = "Could not capture a stable active keyboard mode"
+
         return status
     
     def set_fan_speed(self, cpu_speed: int, gpu_speed: int) -> bool:
@@ -229,7 +243,7 @@ class LinuwuSenseController:
     def save_profile(self, name: str) -> bool:
         """Save current settings as a profile."""
         try:
-            current_status = self.get_status()
+            current_status = self.get_status(for_profile=True)
             if 'error' in current_status:
                 print(f"Error: {current_status['error']}")
                 return False
@@ -254,6 +268,10 @@ class LinuwuSenseController:
             with open(profile_path, 'r') as f:
                 profile_data = json.load(f)
             
+            lighting = select_lighting(profile_data)
+            if lighting and not self.four_zone_path:
+                raise ValueError("Keyboard lighting unavailable")
+
             # Apply settings from profile
             success = True
             
@@ -286,7 +304,7 @@ class LinuwuSenseController:
                 if not self.set_usb_charging(int(profile_data['usb_charging'])):
                     success = False
             
-            if 'four_zone_mode' in profile_data and self.four_zone_path:
+            if lighting == 'four_zone_mode':
                 try:
                     parts = profile_data['four_zone_mode'].split(',')
                     if len(parts) == 7:
@@ -297,7 +315,7 @@ class LinuwuSenseController:
                     print("Error: Invalid four-zone mode format in profile")
                     success = False
             
-            if 'per_zone_mode' in profile_data and self.four_zone_path:
+            if lighting == 'per_zone_mode':
                 try:
                     parts = profile_data['per_zone_mode'].split(',')
                     if len(parts) == 5:
