@@ -126,20 +126,6 @@ install_dkms_module() {
     print_success "DKMS module installed successfully"
 }
 
-# Function to setup systemd service
-setup_systemd_service() {
-    print_status "Setting up systemd service..."
-    
-    make install-state
-    
-    # Reload systemd and enable service
-    systemctl daemon-reload
-    systemctl enable "$SERVICE_NAME"
-    systemctl start "$SERVICE_NAME"
-    
-    print_success "Systemd service configured"
-}
-
 # Function to setup user permissions
 setup_permissions() {
     print_status "Setting up user permissions..."
@@ -274,7 +260,6 @@ main() {
     backup_existing
     install_dkms_module
     bash ./activate-driver.sh
-    setup_systemd_service
     setup_permissions
     verify_installation
     display_post_install_info

@@ -41,6 +41,8 @@ The script will guide you through the installation process and provide options f
 - Reinstalling or updating drivers while preserving installed kernel releases
 - Checking service status
 
+The menu, Make targets and shell scripts check that the state service stopped cleanly before unloading the driver. On installation they verify that the driver bound to the `acer-wmi` platform device and the service started before updating boot files. Optional features such as keyboard lighting are independent of this check.
+
 ### Method 2: Manual Installation
 
 Run these commands from the project root for a fresh installation.
@@ -142,6 +144,8 @@ If you encounter issues:
 3. Review the installer script output for specific error messages
 4. Check DKMS modules status with `dkms status`
 5. Check the service logs: `journalctl -u linuwu_sense.service`
+
+If saving settings fails, the installer stops before unloading the driver. Record any unsaved settings and resolve the service error before clearing its failed state with `sudo systemctl reset-failed linuwu_sense.service`. Starting the service again can restore older settings. If live driver recovery is incomplete, check the loaded modules and the reported backup directory before rebooting.
 
 ## Multiple kernels
 

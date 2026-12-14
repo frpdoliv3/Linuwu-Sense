@@ -55,18 +55,7 @@ install-state:
 
 uninstall:
 	@sudo bash ./dkms-source.sh check-remove
-	@set -e; unit=linuwu_sense.service; \
-	state=$$(sudo systemctl show --property=LoadState --value "$$unit"); \
-	case "$$state" in \
-		not-found) ;; \
-		loaded) \
-			sudo systemctl stop "$$unit"; \
-			if sudo systemctl is-failed --quiet "$$unit"; then \
-				echo "State service failed. Check journalctl -u $$unit before retrying." >&2; exit 1; \
-			fi; \
-			sudo systemctl disable "$$unit" ;; \
-		*) echo "Cannot safely remove $$unit (LoadState=$$state)" >&2; exit 1 ;; \
-	esac
+	@sudo bash ./activate-driver.sh remove
 	@echo "Removing Turbo OSD popup service for $(REAL_USER)..."
 	@uid=$$(id -u $(REAL_USER) 2>/dev/null); \
 	if [ -n "$$uid" ]; then \
@@ -82,8 +71,6 @@ uninstall:
 	@sudo rm -f /etc/modprobe.d/blacklist-acer_wmi.conf
 	@sudo rm -f /etc/systemd/system/linuwu_sense.service /usr/local/lib/linuwu-sense/state.py
 	@sudo systemctl daemon-reload
-	@sudo rmmod $(MODNAME) 2>/dev/null || true
-	@sudo modprobe acer_wmi
 	@echo "Removing Linuwu-Sense control script..."
 	@sudo rm -f /usr/local/bin/linuwu-sense
 	@echo "Leaving existing groups and tmpfiles policy unchanged."
@@ -115,11 +102,6 @@ install:
 	@test -f "$(KDIR)/Makefile" || { echo "Missing kernel headers for $(KVER)" >&2; exit 1; }
 	sudo bash ./dkms-source.sh install
 	sudo bash ./activate-driver.sh
-	@sleep 2
-	@sudo make install-state
-	@sudo systemctl daemon-reload
-	@sudo systemctl enable linuwu_sense.service
-	@sudo systemctl start linuwu_sense.service
 	@echo "Installing Linuwu-Sense control script..."
 	@sudo install -m 755 Linuwu-Sense.py /usr/local/bin/linuwu-sense
 	@echo "Linuwu-Sense control script installed as 'linuwu-sense' command."

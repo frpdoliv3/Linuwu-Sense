@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 
-class InstallTests(unittest.TestCase):
+class InstallerFixture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -81,11 +81,85 @@ fi
         return source
 
     def execute(self, *args, success=True):
-        env = dict(os.environ, PATH=f"{self.root}:/usr/bin:/bin")
+        env = dict(os.environ, PATH=f"{self.root}:/usr/bin:/bin", TMPDIR=str(self.root))
         result = subprocess.run(args, cwd=self.root, env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode == 0, success, result.stderr)
         return result
 
+    def stage_activation(self):
+        script = Path("activate-driver.sh").read_text()
+        (self.root / "activate-driver.sh").write_text(
+            script.replace("/sys/module/", "loaded/").replace("/etc/", "etc/")
+            .replace("/usr/local/", "usr/local/"))
+        self.blacklist = self.root / "etc/modprobe.d/blacklist-acer_wmi.conf"
+        self.autoload = self.root / "etc/modules-load.d/linuwu_sense.conf"
+        self.unit = self.root / "etc/systemd/system/linuwu_sense.service"
+        self.helper = self.root / "usr/local/lib/linuwu-sense/state.py"
+        self.driver = self.root / "loaded/linuwu_sense"
+        self.bound = self.driver / "drivers/platform:acer-wmi/acer-wmi"
+        self.stock = self.root / "loaded/acer_wmi"
+        for path in (self.blacklist, self.autoload, self.unit, self.helper):
+            path.parent.mkdir(parents=True, exist_ok=True)
+        self.stub("make", """if [[ $1 == install-state ]]; then
+    echo install-state >> calls
+    echo new > usr/local/lib/linuwu-sense/state.py
+    [[ ! -e fault-install-state ]] || exit 1
+    echo new > etc/systemd/system/linuwu_sense.service
+    exit 0
+fi
+exec /usr/bin/make "$@"
+""")
+        self.stub("sleep", "exit 0")
+        self.stub("modprobe", """echo "modprobe $*" >> calls
+echo "modprobe $*" >> reloads
+[[ ! -e fault-load-$1 ]] || exit 1
+mkdir -p "loaded/$1"
+if [[ $1 == linuwu_sense && ! -e unbound ]]; then
+    mkdir -p "loaded/$1/drivers/platform:acer-wmi/acer-wmi"
+fi
+""")
+        self.stub("rmmod", """echo "rmmod $*" >> calls
+[[ ! -e busy ]] || exit 1
+python3 -c 'import shutil,sys; shutil.rmtree(sys.argv[1])' "loaded/$1"
+""")
+        self.stub("systemctl", """echo "$*" >> calls
+[[ ! -e fault-$1 ]] || exit 1
+case $1 in
+    show) if [[ -f active || -f etc/systemd/system/linuwu_sense.service ]]; then
+              echo loaded
+          else echo not-found; fi ;;
+    is-active) [[ -f active ]] ;;
+    is-failed) [[ -f failed ]] ;;
+    is-enabled) [[ -f enabled ]] ;;
+    enable) touch enabled ;;
+    disable) if [[ -f enabled ]]; then unlink enabled; fi ;;
+    stop) if [[ -f active ]]; then
+              unlink active
+              if [[ -f fault-save ]]; then touch failed; fi
+              if [[ -f legacy ]]; then rmmod linuwu_sense; fi
+          fi ;;
+    start) touch active ;;
+esac
+""")
+
+    def live_installer(self):
+        self.stage_activation()
+        makefile = self.root / "Makefile"
+        makefile.write_text(makefile.read_text().replace("KDIR  := /lib/modules", "KDIR  := modules"))
+        self.stub("sudo", """echo "$*" >> calls
+case "$1 $2" in
+    "bash ./dkms-source.sh"|"bash ./activate-driver.sh"|"make dkms-remove") exec "$@" ;;
+    "rm -f")
+        for path in "${@:3}"; do
+            case "$path" in
+                /etc/*|/usr/local/*) if [[ -f .$path ]]; then unlink ".$path"; fi ;;
+            esac
+        done ;;
+esac
+""")
+
+
+class InstallTests(InstallerFixture):
     def test_fresh_registration(self):
         self.execute("make", "dkms-add")
         self.assertEqual(self.log.read_text().strip(), "add -m linuwu_sense -v 1.0")
@@ -223,26 +297,6 @@ fi
         self.execute("make", "dkms-remove")
         self.assertFalse(active.is_symlink())
 
-    def live_installer(self):
-        makefile = self.root / "Makefile"
-        makefile.write_text(makefile.read_text().replace("KDIR  := /lib/modules", "KDIR  := modules"))
-        script = Path("activate-driver.sh").read_text()
-        (self.root / "activate-driver.sh").write_text(
-            script.replace("/sys/module/", "loaded/").replace("/etc/", "etc/"))
-        self.blacklist = self.root / "etc/modprobe.d/blacklist-acer_wmi.conf"
-        self.autoload = self.root / "etc/modules-load.d/linuwu_sense.conf"
-        for path in (self.blacklist, self.autoload):
-            path.parent.mkdir(parents=True)
-        self.stub("sudo", """echo "$*" >> calls
-case "$1 $2" in
-    "bash ./dkms-source.sh"|"bash ./activate-driver.sh") exec "$@" ;;
-esac
-""")
-        self.stub("systemctl", 'echo "$*" >> calls; [[ $1 != is-active || -f active ]]')
-        self.stub("sleep", "exit 0")
-        self.stub("modprobe", 'echo "$0 $*" >> calls; echo "modprobe $*" >> reloads; mkdir -p "loaded/$1"')
-        self.stub("rmmod", 'echo "rmmod $*" >> calls; rmdir "loaded/$1"')
-
     def test_busy_module_aborts_both_installers_and_restores_service(self):
         self.live_installer()
         driver = self.root / "loaded/linuwu_sense"
@@ -257,8 +311,6 @@ esac
 check_root() { :; }
 check_dependencies() { :; }
 backup_existing() { :; }
-install_dkms_module() { :; }
-setup_systemd_service() { echo install-state >> calls; }
 setup_permissions() { :; }
 verify_installation() { :; }
 main
@@ -350,13 +402,17 @@ exec ./working-dkms "$@"
         self.assertTrue((self.db / "linuwu_sense/kernel-6.12-fallback-x86_64").is_dir())
 
     def uninstall_stubs(self, state="not-found", fail_stop=False, failed_save=False):
-        self.stub("sudo", f"""if [[ $1 == bash ]]; then exec "$@"; fi
+        self.stage_activation()
+        self.stub("sudo", """if [[ $1 == bash ]]; then exec "$@"; fi
 echo "$*" >> privileged
-case "$1 $2" in
-    "systemctl show") echo {state} ;;
-    "systemctl stop") exit {int(fail_stop)} ;;
-    "systemctl is-failed") exit {int(not failed_save)} ;;
-    "make dkms-remove") exec "$@" ;;
+if [[ $1 == make && $2 == dkms-remove ]]; then exec "$@"; fi
+""")
+        self.stub("systemctl", f"""echo "systemctl $*" >> privileged
+case $1 in
+    show) echo {state} ;;
+    is-active|is-enabled) exit 1 ;;
+    stop) exit {int(fail_stop)} ;;
+    is-failed) exit {int(not failed_save)} ;;
 esac
 """)
         return self.root / "privileged"
