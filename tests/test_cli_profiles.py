@@ -66,3 +66,55 @@ class ProfileTests(unittest.TestCase):
         self.assertTrue(self.controller.load_profile("test"))
         self.assertEqual((self.keyboard / "four_zone_mode").read_text(), EFFECT)
         self.assertFalse((self.keyboard / "per_zone_mode").exists())
+
+    def test_validate_entire_profile_before_any_write(self):
+        malformed = [
+            ("battery_limiter", "-1"), ("lcd_override", "false"),
+            ("backlight_timeout", False), ("boot_animation_sound", 1),
+            ("usb_charging", "11"), ("fan_speed", "1,2,3"),
+            ("fan_speed", "0,101"), ("four_zone_mode", "3,7"),
+            ("four_zone_mode", "3,7,90,0,1,2,3"), ("four_zone_mode", "1,9,90,1,1,2,256"),
+            ("per_zone_mode", "000000,000000,000000,0"),
+            ("per_zone_mode", "gggggg,000000,000000,000000,0"),
+            ("per_zone_mode", "000000,000000,000000,000000,101"),
+            ("unknown", "0"),
+        ]
+        for key, value in malformed:
+            with self.subTest(key=key, value=value):
+                self.profile.write_text(json.dumps({"usb_charging": "10", "fan_speed": "50,60",
+                                                    key: value}))
+                self.assertFalse(self.controller.load_profile("test"))
+                self.assertEqual(list(self.sense.iterdir()), [])
+                self.assertEqual(list(self.keyboard.iterdir()), [])
+        for raw in ("[]", "{}", '{"fan_speed":"1,2","fan_speed":"3,4"}'):
+            self.profile.write_text(raw)
+            self.assertFalse(self.controller.load_profile("test"))
+            self.assertEqual(list(self.sense.iterdir()), [])
+
+    def test_unknown_status_is_never_saved_as_off(self):
+        self.controller.four_zone_path = None
+        self.profile.write_text("original")
+        for key in (*self.cli.SWITCHES, "usb_charging"):
+            (self.sense / key).write_text("-1")
+        output = io.StringIO()
+        with patch.object(self.cli, "LinuwuSenseController", return_value=self.controller), \
+                patch("sys.argv", ["linuwu-sense", "--status"]), contextlib.redirect_stdout(output):
+            self.cli.main()
+        self.assertEqual(output.getvalue().count("Unknown"), 5)
+        self.assertFalse(self.controller.save_profile("test"))
+        self.assertEqual(self.profile.read_text(), "original")
+
+    def test_real_zeros_round_trip_without_starting_calibration(self):
+        self.controller.four_zone_path = None
+        settings = {key: "0" for key in (*self.cli.SWITCHES, "usb_charging")}
+        settings["fan_speed"] = "0,0"
+        for key, value in settings.items():
+            (self.sense / key).write_text(value)
+        (self.sense / "battery_calibration").write_text("1")
+        self.assertTrue(self.controller.save_profile("test"))
+        self.assertEqual(json.loads(self.profile.read_text()), settings)
+        for key in settings:
+            (self.sense / key).write_text("1")
+        self.assertTrue(self.controller.load_profile("test"))
+        for key, value in settings.items():
+            self.assertEqual((self.sense / key).read_text(), value)

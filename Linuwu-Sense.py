@@ -16,9 +16,10 @@ License: GPL-3.0
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
-from typing import Optional, Tuple, Dict, Any
+from typing import Optional, Dict, Any
 
 # Configuration
 CONFIG_DIR = Path.home() / ".config" / "linuwu-sense" / "saved_profiles"
@@ -42,6 +43,65 @@ def select_lighting(profile):
     if len(modes) > 1:
         raise ValueError("Ambiguous lighting profile. Remove the inactive mode or set active_mode")
     return modes[0] if modes else None
+
+
+SWITCHES = ("battery_limiter", "backlight_timeout", "boot_animation_sound", "lcd_override")
+PROFILE_CONTROLS = ("fan_speed", *SWITCHES, "usb_charging")
+
+
+def unique_fields(pairs):
+    record = dict(pairs)
+    if len(record) != len(pairs):
+        raise ValueError("Duplicate profile field")
+    return record
+
+
+def validate_profile(profile):
+    """Build the complete set of validated sysfs writes before applying any."""
+    if not isinstance(profile, dict):
+        raise ValueError("Expected a profile object")
+    lighting = select_lighting(profile)
+    writes = {}
+    for key, value in profile.items():
+        if key == "active_mode":
+            continue
+        if not isinstance(value, str):
+            raise ValueError(f"Invalid value for {key}")
+        if key in SWITCHES or key == "battery_calibration":
+            valid = value in ("0", "1")
+        elif key == "usb_charging":
+            valid = value in ("0", "10", "20", "30")
+        elif key in ("fan_speed", *LIGHTING_MODES):
+            fields = value.split(",")
+            if key == "per_zone_mode":
+                if len(fields) != 5 or not all(re.fullmatch(r"[a-fA-F0-9]{6}", x)
+                                               for x in fields[:4]):
+                    raise ValueError("Invalid zone colors")
+                fields = fields[4:]
+                limits = (100,)
+            elif key == "four_zone_mode":
+                limits = (7, 9, 100, 2, 255, 255, 255)
+            else:
+                limits = (100, 100)
+            valid = len(fields) == len(limits) and all(
+                re.fullmatch(r"0|[1-9][0-9]{0,2}", field) and int(field) <= limit
+                for field, limit in zip(fields, limits))
+            if valid and key == "four_zone_mode" and fields[0] in ("3", "4"):
+                valid = fields[3] != "0"
+        else:
+            raise ValueError(f"Unknown profile field {key}")
+        if not valid:
+            raise ValueError(f"Invalid or unavailable value for {key}")
+        # Calibration is a one-shot action. Older snapshots included its status.
+        if key in PROFILE_CONTROLS or key == lighting:
+            writes[key] = value
+    if not writes:
+        raise ValueError("No restorable settings")
+    return writes
+
+
+def switch_status(value, on="Enabled", off="Disabled"):
+    return {"1": on, "0": off}.get(value, "Unknown")
 
 
 class LinuwuSenseController:
@@ -248,6 +308,7 @@ class LinuwuSenseController:
                 print(f"Error: {current_status['error']}")
                 return False
             
+            current_status = validate_profile(current_status)
             profile_path = CONFIG_DIR / f"{name}.json"
             with open(profile_path, 'w') as f:
                 json.dump(current_status, f, indent=2)
@@ -266,66 +327,18 @@ class LinuwuSenseController:
                 return False
             
             with open(profile_path, 'r') as f:
-                profile_data = json.load(f)
-            
-            lighting = select_lighting(profile_data)
-            if lighting and not self.four_zone_path:
+                profile_data = json.load(f, object_pairs_hook=unique_fields)
+            writes = validate_profile(profile_data)
+            if not self.four_zone_path and any(key in LIGHTING_MODES for key in writes):
                 raise ValueError("Keyboard lighting unavailable")
 
-            # Apply settings from profile
             success = True
-            
-            if 'fan_speed' in profile_data:
-                try:
-                    cpu, gpu = map(int, profile_data['fan_speed'].split(','))
-                    if not self.set_fan_speed(cpu, gpu):
-                        success = False
-                except ValueError:
-                    print("Error: Invalid fan speed format in profile")
+            for key, value in writes.items():
+                write = self._write_four_zone_sysfs if key in LIGHTING_MODES else self._write_sysfs
+                if not write(key, value):
+                    print(f"Failed to apply {key}")
                     success = False
-            
-            if 'battery_limiter' in profile_data:
-                if not self.set_battery_limiter(profile_data['battery_limiter'] == '1'):
-                    success = False
-            
-            if 'backlight_timeout' in profile_data:
-                if not self.set_backlight_timeout(profile_data['backlight_timeout'] == '1'):
-                    success = False
-            
-            if 'boot_animation_sound' in profile_data:
-                if not self.set_boot_animation_sound(profile_data['boot_animation_sound'] == '1'):
-                    success = False
-            
-            if 'lcd_override' in profile_data:
-                if not self.set_lcd_override(profile_data['lcd_override'] == '1'):
-                    success = False
-            
-            if 'usb_charging' in profile_data:
-                if not self.set_usb_charging(int(profile_data['usb_charging'])):
-                    success = False
-            
-            if lighting == 'four_zone_mode':
-                try:
-                    parts = profile_data['four_zone_mode'].split(',')
-                    if len(parts) == 7:
-                        mode, speed, brightness, direction, red, green, blue = map(int, parts)
-                        if not self.set_four_zone_mode(mode, speed, brightness, direction, red, green, blue):
-                            success = False
-                except ValueError:
-                    print("Error: Invalid four-zone mode format in profile")
-                    success = False
-            
-            if lighting == 'per_zone_mode':
-                try:
-                    parts = profile_data['per_zone_mode'].split(',')
-                    if len(parts) == 5:
-                        zone1, zone2, zone3, zone4, brightness = parts
-                        if not self.set_per_zone_mode(zone1, zone2, zone3, zone4, int(brightness)):
-                            success = False
-                except ValueError:
-                    print("Error: Invalid per-zone mode format in profile")
-                    success = False
-            
+
             if success:
                 print(f"Profile '{name}' loaded successfully")
             else:
@@ -451,24 +464,18 @@ Examples:
         if 'fan_speed' in status:
             print(f"Fan Speed: {status['fan_speed']}")
         
-        if 'battery_limiter' in status:
-            print(f"Battery Limiter: {'Enabled' if status['battery_limiter'] == '1' else 'Disabled'}")
-        
-        if 'battery_calibration' in status:
-            print(f"Battery Calibration: {'Active' if status['battery_calibration'] == '1' else 'Inactive'}")
-        
-        if 'backlight_timeout' in status:
-            print(f"Backlight Timeout: {'Enabled' if status['backlight_timeout'] == '1' else 'Disabled'}")
-        
-        if 'boot_animation_sound' in status:
-            print(f"Boot Animation: {'Enabled' if status['boot_animation_sound'] == '1' else 'Disabled'}")
-        
-        if 'lcd_override' in status:
-            print(f"LCD Override: {'Enabled' if status['lcd_override'] == '1' else 'Disabled'}")
-        
-        if 'usb_charging' in status:
-            print(f"USB Charging: {status['usb_charging']}%")
-        
+        labels = {"battery_limiter": "Battery Limiter", "backlight_timeout": "Backlight Timeout",
+                  "boot_animation_sound": "Boot Animation", "lcd_override": "LCD Override"}
+        for key, label in labels.items():
+            if key in status:
+                print(f"{label}: {switch_status(status[key])}")
+        if "battery_calibration" in status:
+            calibration = switch_status(status["battery_calibration"], "Active", "Inactive")
+            print(f"Battery Calibration: {calibration}")
+        if "usb_charging" in status:
+            level = status["usb_charging"]
+            print("USB Charging:", f"{level}%" if level in ("0", "10", "20", "30") else "Unknown")
+
         if 'four_zone_mode' in status:
             print(f"Four-Zone Mode: {status['four_zone_mode']}")
         
