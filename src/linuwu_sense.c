@@ -2695,6 +2695,8 @@ static struct quirk_entry quirk_acer_nitro = {
      return -EOPNOTSUPP;
  }
 
+ static int select_hotkey_profile(bool on_ac, int previous, int id);
+
  static int acer_thermal_profile_change(void)
  {
      enum platform_profile_option profile;
@@ -2725,7 +2727,7 @@ static struct quirk_entry quirk_acer_nitro = {
          return -EOPNOTSUPP;
      if (next == current_id)
          return 0;
-     return select_thermal_profile(on_ac, next);
+     return select_hotkey_profile(on_ac, current_id, next);
  }
 
  /*
@@ -3523,14 +3525,19 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
      return state;
  }
 
+ static bool profile_resets_fans(int id)
+ {
+     return id == ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET ||
+            id == ACER_PREDATOR_V4_THERMAL_PROFILE_ECO;
+ }
+
  static void remember_profile_change(bool on_ac, int id)
  {
      struct acer_predator_state *state = manual_power_state(on_ac);
 
      state->thermal_profile = id;
      /* Selecting Quiet or Eco also explicitly restores automatic fans. */
-     if (id == ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET ||
-         id == ACER_PREDATOR_V4_THERMAL_PROFILE_ECO) {
+     if (profile_resets_fans(id)) {
          state->cpu_fan_speed = 0;
          state->gpu_fan_speed = 0;
      }
@@ -3610,6 +3617,13 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
                       id == ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED);
  }
 
+ static void read_fan_state(struct acer_predator_state *state)
+ {
+     guard(mutex)(&fan_lock);
+     state->cpu_fan_speed = cpu_fan_speed;
+     state->gpu_fan_speed = gpu_fan_speed;
+ }
+
  static int read_power_state(struct acer_predator_state *state)
  {
      enum platform_profile_option profile;
@@ -3619,9 +3633,7 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
      if (err)
          return err;
      state->thermal_profile = acer_profile_id(profile);
-     guard(mutex)(&fan_lock);
-     state->cpu_fan_speed = cpu_fan_speed;
-     state->gpu_fan_speed = gpu_fan_speed;
+     read_fan_state(state);
      return 0;
  }
 
@@ -3686,26 +3698,50 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
      return 0;
  }
 
- /* Both the mode key and platform profile setter hold power_state_lock. */
+ /* Direct selections historically set automatic fans BEFORE Quiet/Eco.
+  * Only the fan settings need a rollback snapshot. Both callers hold
+  * power_state_lock, so no other manual change can interleave here. */
  static int select_thermal_profile(bool on_ac, int id)
  {
      struct acer_predator_state target = { .thermal_profile = id };
-     struct acer_predator_state old;
+     struct acer_predator_state old = {};
+     bool reset = profile_resets_fans(id);
      int err;
 
      if (!valid_power_state(&target, on_ac))
          return -EOPNOTSUPP;
-     if (id == ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET ||
-         id == ACER_PREDATOR_V4_THERMAL_PROFILE_ECO) {
-         err = read_power_state(&old);
-         if (err)
-             return err;
-         err = apply_power_state(&target, on_ac, &old, NULL);
-     } else {
-         err = write_thermal_profile(id);
-         if (!err && !quirks->ec_mmio_profile && id != acer_predator_v4_max_perf)
-             last_non_turbo_profile = id;
+     if (reset) {
+         read_fan_state(&old);
+         if (ACPI_FAILURE(acer_set_fan_speed(0, 0)))
+             return -EIO;
      }
+     err = write_thermal_profile(id);
+     if (err) {
+         if (reset && (old.cpu_fan_speed || old.gpu_fan_speed) &&
+             ACPI_FAILURE(acer_set_fan_speed(old.cpu_fan_speed, old.gpu_fan_speed))) {
+             pending_power_state = power_state_for(on_ac);
+             pr_warn("Could not restore fan settings after profile failure\n");
+         }
+         return err;
+     }
+     if (on_ac && !quirks->ec_mmio_profile && id != acer_predator_v4_max_perf)
+         last_non_turbo_profile = id;
+     remember_profile_change(on_ac, id);
+     return 0;
+ }
+
+ /* The mode key and power transitions use the opposite, profile-first
+  * order. Reuse the profile read that selected the next mode. */
+ static int select_hotkey_profile(bool on_ac, int previous, int id)
+ {
+     struct acer_predator_state target = { .thermal_profile = id };
+     struct acer_predator_state old = { .thermal_profile = previous };
+     int err;
+
+     if (!profile_resets_fans(id))
+         return select_thermal_profile(on_ac, id);
+     read_fan_state(&old);
+     err = apply_power_state(&target, on_ac, &old, NULL);
      if (!err)
          remember_profile_change(on_ac, id);
      return err;

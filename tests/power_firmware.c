@@ -193,6 +193,15 @@ int set_profile(int id)
     return acer_predator_v4_platform_profile_set(NULL, acer_profile_option(id));
 }
 
+int set_profile_without_readback(int id)
+{
+    reads = 0;
+    fail_read = 1;
+    int status = set_profile(id);
+    fail_read = 0;
+    return status ? status : reads;
+}
+
 void set_cycling(int enabled)
 {
     cycle_gaming_thermal_profile = enabled;

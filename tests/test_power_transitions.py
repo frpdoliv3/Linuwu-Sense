@@ -281,6 +281,38 @@ class PowerTransitions(unittest.TestCase):
                             self.check_stop([20, 30, 1, 0, 0, 0] if on_ac else
                                             [0, 0, 6, 70, 80, 5])
 
+    def test_upstream_quiet_and_eco_command_order(self):
+        auto = (14, 0x410009)
+        for on_ac, profile, payload in ((True, 0, 0x000b), (False, 6, 0x060b)):
+            for key in (False, True):
+                with self.subTest(on_ac=on_ac, key=key):
+                    self.start(on_ac, [20, 30, 1, 70, 80, 5])
+                    self.driver.clear_commands()
+                    if key:
+                        self.assertEqual(self.driver.hotkey(), 0)
+                        self.check_commands((22, payload), auto)
+                    else:
+                        self.assertEqual(self.driver.set_profile_without_readback(profile), 0)
+                        self.check_commands(auto, (22, payload))
+
+    def test_direct_quiet_failure_never_rewrites_the_thermal_profile(self):
+        for bad_profile, bad_fan in ((0, 1), (1, 0), (1, 2)):
+            with self.subTest(bad_profile=bad_profile, bad_fan=bad_fan):
+                self.start(True)
+                self.driver.clear_commands()
+                self.driver.inject_failures(bad_profile, bad_fan)
+                self.assertEqual(self.driver.set_profile(0), -errno.EIO)
+                self.driver.inject_failures(0, 0)
+                if bad_fan == 1:
+                    self.check_commands((14, 0x410009))
+                elif bad_fan == 2:
+                    self.check_commands((14, 0x410009), (22, 0xb), (14, 0xc30009))
+                else:
+                    self.check_commands((14, 0x410009), (22, 0xb), (14, 0xc30009),
+                                        (16, 0x4601), (16, 0x5004))
+                self.check_active("0,0,5" if bad_fan == 2 else "70,80,5")
+                self.check_stop()
+
     def test_unsupported_quiet_does_not_change_fans(self):
         self.start(True)
         previous = self.driver.set_supported_profiles((1 << 1) | (1 << 5) | (1 << 6))
