@@ -18,6 +18,7 @@ def build_driver(directory):
     callbacks = [
         section("struct func_input_params {", "struct hotkey_function_type_aa {"),
         section("static acpi_status acer_wmi_buffer(", "static acpi_status __init AMW0_find_mailled("),
+        section("static acpi_status acer_decode_wmi_result(", "static acpi_status WMID_get_u32("),
         section("static acpi_status wmid3_read_devices(", "static acpi_status wmid3_get_device_status("),
         section("static acpi_status wmid3_write(", "static acpi_status wmid_v2_set_u32("),
         section("static acpi_status __init wmid3_set_function_mode(", "static int __init acer_wmi_accel_setup("),
@@ -52,6 +53,27 @@ class WMID3Tests(unittest.TestCase):
 
     def reply(self, data, kind=BUFFER, call=2):
         self.driver.reply(call, kind, data, len(data) if data is not None else 4)
+
+    def test_legacy_scalars(self):
+        execute = self.driver.legacy_reply
+        execute.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t,
+                            ctypes.POINTER(ctypes.c_uint32)]
+        value = ctypes.c_uint32()
+        for kind, data, expected in ((BUFFER, OK, 0), (INTEGER, OK, 42),
+                                     (BUFFER, b"abcd", 0x64636261),
+                                     (BUFFER, b"abcdefgh", 0x64636261)):
+            value.value = 123
+            self.assertEqual(execute(kind, data, len(data), ctypes.byref(value)), 0)
+            self.assertEqual(value.value, expected)
+        for kind, data in (*INVALID_REPLIES, (2, OK)):
+            if kind == INTEGER:
+                continue
+            value.value = 123
+            size = len(data) if data is not None else 4
+            self.assertNotEqual(execute(kind, data, size, ctypes.byref(value)), 0)
+            self.assertEqual(value.value, 123)
+        self.assertEqual(execute(MISSING, None, 0, None), 0)
+        self.assertNotEqual(execute(TRANSPORT_ERROR, None, 0, None), 0)
 
     def test_optional_modes(self):
         for raw in (False, True):
