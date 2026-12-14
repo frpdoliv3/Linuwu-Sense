@@ -286,6 +286,44 @@ exec ./working-dkms "$@"
         self.assertTrue(marker.exists())
         self.assertFalse(self.log.exists())
 
+    def test_retry_migration_after_add_failure(self):
+        running = os.uname().release
+        fallback = "6.12-fallback"
+        self.register("linuwu-sense")
+        for release in (running, fallback):
+            self.installed_kernel("linuwu-sense", release)
+        self.stub("sudo", """case "$1 $2" in
+    "make dkms-add"|"dkms build"|"dkms install") exec "$@" ;;
+esac
+""")
+        self.stub("systemctl", "exit 1")
+        self.stub("sleep", "exit 0")
+        (self.root / "dkms").rename(self.root / "working-dkms")
+        for failure in ("before", "after", "rebuild"):
+            self.stub("dkms", f"""failure={failure}
+[[ $failure != before || $1 != add ]] || exit 1
+[[ $failure != rebuild || $1 != build || $7 != {fallback} ]] || exit 1
+./working-dkms "$@"
+[[ $failure != after || $1 != add ]]
+""")
+            self.execute("make", "install", f"KDIR=modules/{running}/build", success=False)
+            pending = self.db / ".linuwu_sense-pending"
+            self.assertEqual(set(pending.read_text().splitlines()), {running, fallback})
+            self.stub("dkms", 'exec ./working-dkms "$@"')
+            self.execute("make", "install", f"KDIR=modules/{running}/build")
+            self.assertFalse(pending.exists())
+            for release in (running, fallback):
+                self.assertTrue((self.db / "linuwu_sense" / f"kernel-{release}-x86_64").is_dir())
+
+    def test_invalid_pending_release_blocks_add_but_allows_removal(self):
+        self.register("linuwu-sense")
+        pending = self.db / ".linuwu_sense-pending"
+        pending.write_text("../invalid\n")
+        self.execute("make", "dkms-add", success=False)
+        self.assertFalse(self.log.exists())
+        self.execute("make", "dkms-remove")
+        self.assertFalse(pending.exists())
+
     def test_failed_add_can_be_retried_and_removed(self):
         (self.root / "dkms").rename(self.root / "working-dkms")
         self.stub("dkms", """[[ $1 == add && -d sources/$3-$5 ]] || exit 2
