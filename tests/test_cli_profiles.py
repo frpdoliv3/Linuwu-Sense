@@ -118,3 +118,30 @@ class ProfileTests(unittest.TestCase):
         self.assertTrue(self.controller.load_profile("test"))
         for key, value in settings.items():
             self.assertEqual((self.sense / key).read_text(), value)
+
+    def test_empty_and_failed_reads_keep_existing_profile(self):
+        self.controller.four_zone_path = None
+        self.profile.write_text("original")
+        self.assertFalse(self.controller.save_profile("test"))
+        (self.sense / "fan_speed").write_text("12,34")
+        (self.sense / "lcd_override").write_text("1")
+        for readings in ((None,), ("12,34", None)):
+            with patch.object(self.controller, "_read_sysfs", side_effect=readings):
+                self.assertFalse(self.controller.save_profile("test"))
+                self.assertEqual(self.profile.read_text(), "original")
+        for error in (OSError("I/O error"), PermissionError("unreadable")):
+            with patch("builtins.open", side_effect=error):
+                self.assertFalse(self.controller.save_profile("test"))
+            self.assertEqual(self.profile.read_text(), "original")
+
+    def test_atomic_save_on_model_with_only_fan_control(self):
+        self.controller.four_zone_path = None
+        (self.sense / "fan_speed").write_text("12,34")
+        self.profile.write_text("original")
+        for target in ("json.dump", "os.fsync", "os.replace"):
+            with patch(target, side_effect=OSError("interrupted")):
+                self.assertFalse(self.controller.save_profile("test"))
+            self.assertEqual(self.profile.read_text(), "original")
+            self.assertEqual(list(self.cli.CONFIG_DIR.iterdir()), [self.profile])
+        self.assertTrue(self.controller.save_profile("test"))
+        self.assertEqual(json.loads(self.profile.read_text()), {"fan_speed": "12,34"})

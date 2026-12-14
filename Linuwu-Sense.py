@@ -18,6 +18,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 from typing import Optional, Dict, Any
 
@@ -169,37 +170,20 @@ class LinuwuSenseController:
             status['error'] = "Linuwu-Sense module not detected or not loaded"
             return status
         
-        # Thermal and fan controls
-        fan_speed = self._read_sysfs('fan_speed')
-        if fan_speed:
-            status['fan_speed'] = fan_speed
-        
-        # Battery controls
-        battery_limiter = self._read_sysfs('battery_limiter')
-        if battery_limiter is not None:
-            status['battery_limiter'] = battery_limiter
-        
-        battery_calibration = self._read_sysfs('battery_calibration')
-        if battery_calibration is not None:
-            status['battery_calibration'] = battery_calibration
-        
-        # Miscellaneous controls
-        backlight_timeout = self._read_sysfs('backlight_timeout')
-        if backlight_timeout is not None:
-            status['backlight_timeout'] = backlight_timeout
-        
-        boot_animation_sound = self._read_sysfs('boot_animation_sound')
-        if boot_animation_sound is not None:
-            status['boot_animation_sound'] = boot_animation_sound
-        
-        lcd_override = self._read_sysfs('lcd_override')
-        if lcd_override is not None:
-            status['lcd_override'] = lcd_override
-        
-        usb_charging = self._read_sysfs('usb_charging')
-        if usb_charging is not None:
-            status['usb_charging'] = usb_charging
-        
+        # Absent controls are normal on some models. Once advertised, a
+        # control must yield a valid reading for a complete named profile.
+        if for_profile:
+            available = set(os.listdir(self.sense_path))
+            controls = [key for key in PROFILE_CONTROLS if key in available]
+        else:
+            controls = (*PROFILE_CONTROLS, "battery_calibration")
+        for key in controls:
+            value = self._read_sysfs(key)
+            if value is not None:
+                status[key] = value
+            elif for_profile:
+                return {"error": f"Could not read {key}"}
+
         # The last lighting write selects the mode, so never replay both.
         if self.four_zone_path:
             mode = self._read_four_zone_sysfs("active_mode")
@@ -310,8 +294,17 @@ class LinuwuSenseController:
             
             current_status = validate_profile(current_status)
             profile_path = CONFIG_DIR / f"{name}.json"
-            with open(profile_path, 'w') as f:
-                json.dump(current_status, f, indent=2)
+            if profile_path.parent != CONFIG_DIR:
+                raise ValueError("Expected a profile name in saved_profiles")
+            tmp = tempfile.NamedTemporaryFile(mode="w", dir=CONFIG_DIR, delete=False)
+            try:
+                with tmp:
+                    json.dump(current_status, tmp, indent=2)
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                os.replace(tmp.name, profile_path)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
             print(f"Profile '{name}' saved successfully")
             return True
         except Exception as e:
