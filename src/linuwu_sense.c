@@ -385,9 +385,11 @@ enum acer_wmi_predator_v4_oc {
     "Untested on this hardware generation - the relevant WMI methods may simply not exist.");
  
  struct acer_data {
-     int mailled;
+     u32 mailled;
      int threeg;
-     int brightness;
+     u32 brightness;
+     bool mailled_valid;
+     bool brightness_valid;
  };
  
  struct acer_debug {
@@ -2217,7 +2219,8 @@ static struct quirk_entry quirk_acer_nitro = {
  static int read_brightness(struct backlight_device *bd)
  {
      u32 value;
-     get_u32(&value, ACER_CAP_BRIGHTNESS);
+     if (ACPI_FAILURE(get_u32(&value, ACER_CAP_BRIGHTNESS)))
+         return -EIO;
      return value;
  }
  
@@ -2225,9 +2228,7 @@ static struct quirk_entry quirk_acer_nitro = {
  {
      int intensity = backlight_get_brightness(bd);
  
-     set_u32(intensity, ACER_CAP_BRIGHTNESS);
- 
-     return 0;
+     return ACPI_FAILURE(set_u32(intensity, ACER_CAP_BRIGHTNESS)) ? -EIO : 0;
  }
  
  static const struct backlight_ops acer_bl_ops = {
@@ -2239,10 +2240,16 @@ static struct quirk_entry quirk_acer_nitro = {
  {
      struct backlight_properties props;
      struct backlight_device *bd;
- 
+     int initial;
+
      memset(&props, 0, sizeof(struct backlight_properties));
      props.type = BACKLIGHT_PLATFORM;
      props.max_brightness = max_brightness;
+     props.power = BACKLIGHT_POWER_ON;
+     /* Seed the class device without writing a reading back to firmware. */
+     initial = read_brightness(NULL);
+     if (initial >= 0)
+         props.brightness = initial;
      bd = backlight_device_register("acer-wmi", dev, NULL, &acer_bl_ops,
                         &props);
      if (IS_ERR(bd)) {
@@ -2252,10 +2259,6 @@ static struct quirk_entry quirk_acer_nitro = {
      }
  
      acer_backlight_device = bd;
-
-     bd->props.power = BACKLIGHT_POWER_ON;
-     bd->props.brightness = read_brightness(bd);
-     backlight_update_status(bd);
      return 0;
  }
  
@@ -4606,39 +4609,29 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out)
  #ifdef CONFIG_PM_SLEEP
  static int acer_suspend(struct device *dev)
  {
-     u32 value;
      struct acer_data *data = &interface->data;
- 
-     if (!data)
-         return -ENOMEM;
- 
-     if (has_cap(ACER_CAP_MAILLED)) {
-         get_u32(&value, ACER_CAP_MAILLED);
+
+     data->mailled_valid = has_cap(ACER_CAP_MAILLED) &&
+         ACPI_SUCCESS(get_u32(&data->mailled, ACER_CAP_MAILLED));
+     if (data->mailled_valid)
          set_u32(LED_OFF, ACER_CAP_MAILLED);
-         data->mailled = value;
-     }
- 
-     if (has_cap(ACER_CAP_BRIGHTNESS)) {
-         get_u32(&value, ACER_CAP_BRIGHTNESS);
-         data->brightness = value;
-     }
- 
+
+     data->brightness_valid = has_cap(ACER_CAP_BRIGHTNESS) &&
+         ACPI_SUCCESS(get_u32(&data->brightness, ACER_CAP_BRIGHTNESS));
      return 0;
  }
- 
+
  static int acer_resume(struct device *dev)
  {
      struct acer_data *data = &interface->data;
- 
-     if (!data)
-         return -ENOMEM;
- 
-     if (has_cap(ACER_CAP_MAILLED))
+
+     if (data->mailled_valid && has_cap(ACER_CAP_MAILLED))
          set_u32(data->mailled, ACER_CAP_MAILLED);
- 
-     if (has_cap(ACER_CAP_BRIGHTNESS))
+     if (data->brightness_valid && has_cap(ACER_CAP_BRIGHTNESS))
          set_u32(data->brightness, ACER_CAP_BRIGHTNESS);
- 
+     data->mailled_valid = false;
+     data->brightness_valid = false;
+
      if (acer_wmi_accel_dev)
          acer_gsensor_init();
  
