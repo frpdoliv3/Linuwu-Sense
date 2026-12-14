@@ -3680,7 +3680,8 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
              pr_warn("Could not restore automatic fan control\n");
          return -EIO;
      }
-     if (state->thermal_profile != acer_predator_v4_max_perf)
+     /* Battery restores must not replace the WMI Turbo toggle's AC target. */
+     if (on_ac && state->thermal_profile != acer_predator_v4_max_perf)
          last_non_turbo_profile = state->thermal_profile;
      return 0;
  }

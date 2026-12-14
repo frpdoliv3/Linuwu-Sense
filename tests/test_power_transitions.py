@@ -24,7 +24,14 @@ def build_driver(directory):
         return source[source.rindex("static ", 0, begin):source.rindex("static ", 0, end)]
 
     enum = source.index("enum acer_predator_v4_thermal_profile {")
+    misc = source.index("enum acer_wmi_gaming_misc_setting {")
+    definitions = ("#define ACER_WMID_SET_GAMING_FAN_", "#define ACER_WMID_SET_GAMING_MISC_",
+                   "#define ACER_GAMING_MISC_SETTING_")
+    commands = [line for line in source.splitlines() if line.strip().startswith(definitions)]
+    commands.append(source[misc:source.index("};", misc) + 2])
+    (directory / "power_commands.h").write_text("\n".join(commands))
     callbacks = [
+        declarations("WMID_gaming_set_misc_setting(", "WMID_gaming_get_misc_setting("),
         source[enum:source.index("};", enum) + 2],
         declarations("acer_profiles[]", "anv15_ec_profile_init("),
         declarations("acer_predator_v4_platform_profile_get(",
@@ -312,6 +319,28 @@ class PowerTransitions(unittest.TestCase):
                 self.assertEqual(self.driver.active(self.buf), expected)
         finally:
             self.driver.set_cycling(1)
+
+    def check_commands(self, *expected):
+        size = self.driver.copy_commands(self.buf)
+        self.assertEqual(self.buf.raw[:size], b"".join(
+            bytes([method]) + value.to_bytes(8, "little") for method, value in expected))
+
+    def test_turbo_toggle_remembers_ac_profile_after_battery_eco(self):
+        self.driver.set_cycling(0)
+        self.addCleanup(self.driver.set_cycling, 1)
+        for profile in (1, 4):
+            with self.subTest(profile=profile):
+                settings = [20, 30, 6, 70, 80, profile]
+                self.start(True, settings)
+                self.assertEqual(self.driver.hotkey(), 0)
+                self.check_active("70,80,5")
+                self.driver.transition(False, 0, 0, 0)
+                self.driver.transition(True, 0, 0, 0)
+                self.driver.clear_commands()
+                self.assertEqual(self.driver.hotkey(), 0)
+                self.check_commands((22, 0x010b if profile == 1 else 0x040b))
+                self.check_active(f"70,80,{profile}")
+                self.check_stop(settings)
 
     def test_profile_notifications_after_unlock(self):
         self.start(True)
