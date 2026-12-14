@@ -98,6 +98,27 @@ class StateTests(unittest.TestCase):
         legacy.write_bytes(b"bad")
         self.assertEqual(state.run(state.restore), 0)  # JSON takes precedence
 
+    def test_legacy_effect_and_json_use_the_validated_restore_control(self):
+        effect = [0, 7, 50, 1, 130, 0, 255]
+        legacy = state.LEGACY / "four_zone_kb_state"
+        legacy.write_bytes(struct.pack("<8B4Qi", 0, *effect, 0, 0, 0, 0, 0))
+        (self.keyboard / "active_mode").write_text(state.EFFECT)
+        interactive = self.keyboard / state.EFFECT
+        interactive.write_text("unchanged")
+        restored = self.keyboard / "restore_four_zone_mode"
+        restored.touch()
+        self.assertEqual(state.run(state.restore), 0)
+        self.assertEqual(restored.read_text(), "0,7,50,1,130,0,255")
+        self.assertEqual(interactive.read_text(), "unchanged")
+        # Simulate the firmware returning the original effect on service stop.
+        interactive.write_text(restored.read_text())
+        self.assertEqual(state.run(state.save), 0)
+        self.assertEqual(json.loads((state.STATE / "keyboard.json").read_text())["values"], effect)
+        legacy.unlink()
+        restored.write_text("")
+        self.assertEqual(state.run(state.restore), 0)
+        self.assertEqual(restored.read_text(), "0,7,50,1,130,0,255")
+
     def test_invalid_legacy_and_json_never_reach_device(self):
         before = self.profiles.read_bytes()
         for data in (b"", bytes(23), bytes(25), struct.pack("<6i", 0, 0, 1, -1, 0, 1)):

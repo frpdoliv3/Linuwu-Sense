@@ -57,7 +57,6 @@ case "$state" in
     *) fail "Cannot safely manage $service (LoadState=$state)" ;;
 esac
 
-backup=$(mktemp -d)
 changed=()
 switching=false
 loaded=false
@@ -66,7 +65,7 @@ enable_changed=false
 started=false
 
 rollback() {
-    local path failed=0 safe=true
+    local path disk_failed=$1 failed=$1 safe=true
     if $started && ! stop_service; then
         echo "Could not safely stop the replacement service." >&2
         safe=false
@@ -94,7 +93,7 @@ rollback() {
         rmmod acer_wmi || failed=1
     fi
     if $had_driver && [[ ! -d /sys/module/linuwu_sense ]]; then
-        if ! modprobe linuwu_sense || ! wait_for_device; then
+        if (( disk_failed )) || ! modprobe linuwu_sense || ! wait_for_device; then
             echo "Could not restore a bound linuwu_sense driver." >&2
             failed=1
             if [[ -d /sys/module/linuwu_sense ]]; then rmmod linuwu_sense; fi
@@ -110,19 +109,22 @@ rollback() {
     return "$failed"
 }
 
-finish() {
-    local status=$?
+finish_activation() {
+    local status=$1 disk_failed=$2
     trap '' HUP INT TERM
     if (( status )) && $switching; then
-        if ! rollback; then
+        if ! rollback "$disk_failed"; then
             echo "Driver recovery incomplete. Check the service and modules before rebooting. Backup retained at $backup" >&2
-            exit 1
+            return 0
         fi
     fi
     rm -rf -- "$backup"
 }
-trap finish EXIT
-trap 'exit 1' HUP INT TERM
+backup=$(mktemp -d)
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    trap 'finish_activation "$?" 0' EXIT
+    trap 'exit 1' HUP INT TERM
+fi
 
 if [[ $action == install ]]; then
     for path in "$blacklist" "$autoload" "$unit" "$helper"; do

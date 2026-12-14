@@ -45,9 +45,10 @@ int take_notifications(void)
 #define AE_BAD_PARAMETER 1
 #define ACPI_SUCCESS(status) ((status) == AE_OK)
 #define ACPI_FAILURE(status) ((status) != AE_OK)
-#define ACER_WMID_MISC_SETTING_PLATFORM_PROFILE 11
-#define ACER_WMID_SET_GAMING_FAN_BEHAVIOR_METHODID 14
-#define ACER_WMID_SET_GAMING_FAN_SPEED_METHODID 16
+#define GENMASK_ULL(h,l) (((1ULL << ((h) + 1)) - 1) & (~0ULL << (l)))
+#define FIELD_PREP(m,x) (((u64)(x) << __builtin_ctzll(m)) & (m))
+#define FIELD_GET(m,x) (((x) & (m)) >> __builtin_ctzll(m))
+#include "power_commands.h"
 
 static int kstrtoint(const char *s, int base, int *out)
 {
@@ -88,16 +89,35 @@ static int WMID_gaming_get_misc_setting(int setting, u8 *value)
     return 0;
 }
 
-static int WMID_gaming_set_misc_setting(int setting, int value)
+/* Each command is one method byte followed by the eight input bytes. */
+static u8 commands[9 * 16];
+static int command_bytes;
+
+void clear_commands(void)
 {
-    if (++writes == fail_write)
-        return -EIO;
-    profile = value;
-    return 0;
+    command_bytes = 0;
+}
+
+int copy_commands(char *buf)
+{
+    memcpy(buf, commands, command_bytes);
+    return command_bytes;
 }
 
 static acpi_status WMI_gaming_execute_u64(u32 method, u64 value, u64 *out)
 {
+    if (command_bytes + 9 <= sizeof(commands)) {
+        commands[command_bytes++] = method;
+        for (int i = 0; i < 8; i++)
+            commands[command_bytes++] = value >> (8 * i);
+    }
+    if (method == ACER_WMID_SET_GAMING_MISC_SETTING_METHODID) {
+        if (++writes == fail_write)
+            return -EIO;
+        profile = FIELD_GET(ACER_GAMING_MISC_SETTING_VALUE_MASK, value);
+        *out = 0;
+        return AE_OK;
+    }
     return ++fan_commands == fail_fan ? -EIO : AE_OK;
 }
 
@@ -171,6 +191,15 @@ int set_fans(const char *fans)
 int set_profile(int id)
 {
     return acer_predator_v4_platform_profile_set(NULL, acer_profile_option(id));
+}
+
+int set_profile_without_readback(int id)
+{
+    reads = 0;
+    fail_read = 1;
+    int status = set_profile(id);
+    fail_read = 0;
+    return status ? status : reads;
 }
 
 void set_cycling(int enabled)

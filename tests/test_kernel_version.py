@@ -14,7 +14,8 @@ class KernelSelectionTests(unittest.TestCase):
             plan = self.plan(*args)
             self.assertEqual(plan.returncode, 0, plan.stderr)
             self.assertIn(f"/lib/modules/{release}/build/Makefile", plan.stdout)
-            self.assertLess(plan.stdout.index("dkms-source.sh install"), plan.stdout.index("activate-driver.sh"))
+            self.assertEqual(plan.stdout.count("dkms-source.sh install"), 1)
+            self.assertNotIn("activate-driver.sh", plan.stdout)
 
     def test_other_kernel_stops_before_live_changes(self):
         plan = self.plan("KVER=other-release")

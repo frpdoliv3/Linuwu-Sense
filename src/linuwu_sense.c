@@ -2695,12 +2695,14 @@ static struct quirk_entry quirk_acer_nitro = {
      return -EOPNOTSUPP;
  }
 
- static int acer_thermal_profile_change(void)
+ static int select_hotkey_profile(bool on_ac, int previous, int id, bool *changed);
+ static void notify_profile_change(void);
+
+ static int acer_thermal_profile_change_locked(bool *changed)
  {
      enum platform_profile_option profile;
      int on_ac, current_id, next, err;
 
-     guard(mutex)(&power_state_lock);
      on_ac = acer_is_on_ac_power();
      if (on_ac < 0)
          return on_ac;
@@ -2725,7 +2727,21 @@ static struct quirk_entry quirk_acer_nitro = {
          return -EOPNOTSUPP;
      if (next == current_id)
          return 0;
-     return select_thermal_profile(on_ac, next);
+     return select_hotkey_profile(on_ac, current_id, next, changed);
+ }
+
+ static int acer_thermal_profile_change(void)
+ {
+     bool changed = false;
+     int err;
+
+     mutex_lock(&power_state_lock);
+     err = acer_thermal_profile_change_locked(&changed);
+     mutex_unlock(&power_state_lock);
+     /* A failed fan command and rollback can leave a new profile live. */
+     if (changed)
+         notify_profile_change();
+     return err;
  }
 
  /*
@@ -3035,8 +3051,8 @@ static struct quirk_entry quirk_acer_nitro = {
          if (return_value.key_num == 0x4  && !has_cap(ACER_CAP_NITRO_SENSE_V4))
              acer_toggle_turbo();
          if ((return_value.key_num == 0x5 || (return_value.key_num == 0x4 && has_cap(ACER_CAP_NITRO_SENSE_V4))) &&
-             platform_profile_support && !acer_thermal_profile_change())
-             platform_profile_notify(platform_profile_device);
+             platform_profile_support)
+             acer_thermal_profile_change();
          break;
      case WMID_AC_EVENT:
          if (has_cap(ACER_CAP_PREDATOR_SENSE | ACER_CAP_NITRO_SENSE_V4) &&
@@ -3523,14 +3539,19 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
      return state;
  }
 
+ static bool profile_resets_fans(int id)
+ {
+     return id == ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET ||
+            id == ACER_PREDATOR_V4_THERMAL_PROFILE_ECO;
+ }
+
  static void remember_profile_change(bool on_ac, int id)
  {
      struct acer_predator_state *state = manual_power_state(on_ac);
 
      state->thermal_profile = id;
      /* Selecting Quiet or Eco also explicitly restores automatic fans. */
-     if (id == ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET ||
-         id == ACER_PREDATOR_V4_THERMAL_PROFILE_ECO) {
+     if (profile_resets_fans(id)) {
          state->cpu_fan_speed = 0;
          state->gpu_fan_speed = 0;
      }
@@ -3610,6 +3631,13 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
                       id == ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED);
  }
 
+ static void read_fan_state(struct acer_predator_state *state)
+ {
+     guard(mutex)(&fan_lock);
+     state->cpu_fan_speed = cpu_fan_speed;
+     state->gpu_fan_speed = gpu_fan_speed;
+ }
+
  static int read_power_state(struct acer_predator_state *state)
  {
      enum platform_profile_option profile;
@@ -3619,9 +3647,7 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
      if (err)
          return err;
      state->thermal_profile = acer_profile_id(profile);
-     guard(mutex)(&fan_lock);
-     state->cpu_fan_speed = cpu_fan_speed;
-     state->gpu_fan_speed = gpu_fan_speed;
+     read_fan_state(state);
      return 0;
  }
 
@@ -3659,14 +3685,12 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
          return err;
      /* A fan failure can leave the new thermal profile live. A later retry
       * will already see it, so report the change on this attempt. */
-     if (changed)
-         *changed = !old || old->thermal_profile != state->thermal_profile;
+     *changed = !old || old->thermal_profile != state->thermal_profile;
      if (ACPI_FAILURE(acer_set_fan_speed(state->cpu_fan_speed, state->gpu_fan_speed))) {
          /* A power change may have made the previous profile illegal. */
          if (old && valid_power_state(old, on_ac) &&
              !write_thermal_profile(old->thermal_profile)) {
-             if (changed)
-                 *changed = false;
+             *changed = false;
              if (ACPI_SUCCESS(acer_set_fan_speed(old->cpu_fan_speed, old->gpu_fan_speed)))
                  return -EIO;
          }
@@ -3680,31 +3704,59 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
              pr_warn("Could not restore automatic fan control\n");
          return -EIO;
      }
-     if (state->thermal_profile != acer_predator_v4_max_perf)
+     /* Battery restores must not replace the WMI Turbo toggle's AC target. */
+     if (on_ac && state->thermal_profile != acer_predator_v4_max_perf)
          last_non_turbo_profile = state->thermal_profile;
      return 0;
  }
 
- /* Both the mode key and platform profile setter hold power_state_lock. */
+ /* Direct selections historically set automatic fans BEFORE Quiet/Eco.
+  * Only the fan settings need a rollback snapshot. Both callers hold
+  * power_state_lock, so no other manual change can interleave here. */
  static int select_thermal_profile(bool on_ac, int id)
  {
      struct acer_predator_state target = { .thermal_profile = id };
-     struct acer_predator_state old;
+     struct acer_predator_state old = {};
+     bool reset = profile_resets_fans(id);
      int err;
 
      if (!valid_power_state(&target, on_ac))
          return -EOPNOTSUPP;
-     if (id == ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET ||
-         id == ACER_PREDATOR_V4_THERMAL_PROFILE_ECO) {
-         err = read_power_state(&old);
-         if (err)
-             return err;
-         err = apply_power_state(&target, on_ac, &old, NULL);
-     } else {
-         err = write_thermal_profile(id);
-         if (!err && !quirks->ec_mmio_profile && id != acer_predator_v4_max_perf)
-             last_non_turbo_profile = id;
+     if (reset) {
+         read_fan_state(&old);
+         if (ACPI_FAILURE(acer_set_fan_speed(0, 0)))
+             return -EIO;
      }
+     err = write_thermal_profile(id);
+     if (err) {
+         if (reset && (old.cpu_fan_speed || old.gpu_fan_speed) &&
+             ACPI_FAILURE(acer_set_fan_speed(old.cpu_fan_speed, old.gpu_fan_speed))) {
+             pending_power_state = power_state_for(on_ac);
+             pr_warn("Could not restore fan settings after profile failure\n");
+         }
+         return err;
+     }
+     if (on_ac && !quirks->ec_mmio_profile && id != acer_predator_v4_max_perf)
+         last_non_turbo_profile = id;
+     remember_profile_change(on_ac, id);
+     return 0;
+ }
+
+ /* The mode key and power transitions use the opposite, profile-first
+  * order. Reuse the profile read that selected the next mode. */
+ static int select_hotkey_profile(bool on_ac, int previous, int id, bool *changed)
+ {
+     struct acer_predator_state target = { .thermal_profile = id };
+     struct acer_predator_state old = { .thermal_profile = previous };
+     int err;
+
+     if (!profile_resets_fans(id)) {
+         err = select_thermal_profile(on_ac, id);
+         *changed = !err;
+         return err;
+     }
+     read_fan_state(&old);
+     err = apply_power_state(&target, on_ac, &old, changed);
      if (!err)
          remember_profile_change(on_ac, id);
      return err;
@@ -4268,7 +4320,8 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out)
      return sprintf(buf, "%d,%d,%d,%d,%d,%d,%d\n",output.gmOutput[0],output.gmOutput[1],output.gmOutput[2],output.gmOutput[4],output.gmOutput[5],output.gmOutput[6],output.gmOutput[7]);
  }
  
- static ssize_t four_zoned_rgb_kb_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count) {
+ static ssize_t write_four_zone_effect(const char *buf, size_t count, bool restore)
+ {
      acpi_status status;
  
      static const u8 limits[] = { 7, 9, 100, 2, 255, 255, 255 };
@@ -4289,39 +4342,17 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out)
      if ((mode == 3 || mode == 4) && !direction)
          return -EINVAL;
 
-     switch (mode) {
-         case 0x0:  // Static mode: Ignore speed and direction
+     /* Upstream replays the seven validated WMI fields as saved. Only
+      * interactive input and HID use the mode-specific input defaults. */
+     if (!restore || quirks->nitro_hid_kb) {
+         if (mode == 0 || (mode == 1 && !quirks->an515_58_rgb_fix))
              speed = 0;
+         if (mode != 3 && mode != 4)
              direction = 0;
-             break;
-         case 0x1:  // Breathing mode: keep speed when the AN515-58 fix is active
-             if (!quirks->an515_58_rgb_fix)
-                 speed = 0;
-             direction = 0;
-             break;
-         case 0x2:  // Neon mode: Ignore red, green, blue, and direction
-             red = 0;
-             green = 0;
-             blue = 0;
-             direction = 0;
-             break;
-         case 0x3:  // Wave mode: Ignore red, green, and blue
-             red = 0;
-             green = 0;
-             blue = 0;
-             break;
-         case 0x4:  // Shifting mode: No restrictions (all values allowed)
-             break;
-         case 0x5: /* Zoom */
-         case 0x6: /* Meteor */
-         case 0x7: /* Twinkling */
-             direction = 0;
-             break;
-         default:
-             pr_err("Invalid mode value.\n");
-             return -EINVAL;
+         if (mode == 2 || mode == 3)
+             red = green = blue = 0;
      }
- 
+
      guard(mutex)(&kb_lock);
      status = set_kb_status(mode,speed,brightness,direction,red,green,blue);
      if (ACPI_FAILURE(status)) {
@@ -4337,6 +4368,19 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out)
  
      return count;
  }
+
+ static ssize_t four_zoned_rgb_kb_store(struct device *dev, struct device_attribute *attr,
+                                        const char *buf, size_t count)
+ {
+     return write_four_zone_effect(buf, count, false);
+ }
+
+ static ssize_t restore_four_zone_mode_store(struct device *dev, struct device_attribute *attr,
+                                             const char *buf, size_t count)
+ {
+     return write_four_zone_effect(buf, count, true);
+ }
+ static DEVICE_ATTR_WO(restore_four_zone_mode);
  
  
  /* Per Zone Mode */
@@ -4535,6 +4579,7 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out)
  static struct device_attribute per_zoned_rgb_mode = __ATTR(per_zone_mode, 0644, per_zoned_rgb_kb_show, per_zoned_rgb_kb_store);
  static struct attribute *four_zoned_kb_attrs[] = {
      &dev_attr_active_mode.attr,
+     &dev_attr_restore_four_zone_mode.attr,
      &four_zoned_rgb_mode.attr,
      &per_zoned_rgb_mode.attr,
      NULL

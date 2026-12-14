@@ -151,7 +151,7 @@ If saving settings fails, the installer stops before unloading the driver. Recor
 
 During an upgrade, `make dkms-add` checks the headers for every kernel with an installed Linuwu Sense module before removing any registration. If headers are missing, install the matching headers and retry. The installer rebuilds each previously installed release and reports a recovery command for any failed build. Only the running kernel gets a live driver reload.
 
-Before removing registrations, the installer saves the installed modules and DKMS build records for each release. If registration, building or installation fails, it restores the previous files for affected kernels and runs `depmod`. Successful upgrades on other kernels stay in place. If recovery fails, inspect the reported backup directory before rebooting.
+Before removing registrations, the installer saves the installed modules and DKMS build records for each release. Full installs keep the running kernel's backup through driver binding, service startup and boot configuration. On failure the installer restores affected builds and runs `depmod` before reloading the previous driver. Successful upgrades on other kernels stay in place. If recovery fails, inspect the reported backup directory before rebooting.
 
 Retry with `sudo make install`. The installer records the original releases in `/var/lib/dkms/.linuwu_sense-pending` and clears the list after a successful migration or explicit removal, even when no registration remains.
 

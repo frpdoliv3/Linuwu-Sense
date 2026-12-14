@@ -24,7 +24,14 @@ def build_driver(directory):
         return source[source.rindex("static ", 0, begin):source.rindex("static ", 0, end)]
 
     enum = source.index("enum acer_predator_v4_thermal_profile {")
+    misc = source.index("enum acer_wmi_gaming_misc_setting {")
+    definitions = ("#define ACER_WMID_SET_GAMING_FAN_", "#define ACER_WMID_SET_GAMING_MISC_",
+                   "#define ACER_GAMING_MISC_SETTING_")
+    commands = [line for line in source.splitlines() if line.strip().startswith(definitions)]
+    commands.append(source[misc:source.index("};", misc) + 2])
+    (directory / "power_commands.h").write_text("\n".join(commands))
     callbacks = [
+        declarations("WMID_gaming_set_misc_setting(", "WMID_gaming_get_misc_setting("),
         source[enum:source.index("};", enum) + 2],
         declarations("acer_profiles[]", "anv15_ec_profile_init("),
         declarations("acer_predator_v4_platform_profile_get(",
@@ -274,6 +281,38 @@ class PowerTransitions(unittest.TestCase):
                             self.check_stop([20, 30, 1, 0, 0, 0] if on_ac else
                                             [0, 0, 6, 70, 80, 5])
 
+    def test_upstream_quiet_and_eco_command_order(self):
+        auto = (14, 0x410009)
+        for on_ac, profile, payload in ((True, 0, 0x000b), (False, 6, 0x060b)):
+            for key in (False, True):
+                with self.subTest(on_ac=on_ac, key=key):
+                    self.start(on_ac, [20, 30, 1, 70, 80, 5])
+                    self.driver.clear_commands()
+                    if key:
+                        self.assertEqual(self.driver.hotkey(), 0)
+                        self.check_commands((22, payload), auto)
+                    else:
+                        self.assertEqual(self.driver.set_profile_without_readback(profile), 0)
+                        self.check_commands(auto, (22, payload))
+
+    def test_direct_quiet_failure_never_rewrites_the_thermal_profile(self):
+        for bad_profile, bad_fan in ((0, 1), (1, 0), (1, 2)):
+            with self.subTest(bad_profile=bad_profile, bad_fan=bad_fan):
+                self.start(True)
+                self.driver.clear_commands()
+                self.driver.inject_failures(bad_profile, bad_fan)
+                self.assertEqual(self.driver.set_profile(0), -errno.EIO)
+                self.driver.inject_failures(0, 0)
+                if bad_fan == 1:
+                    self.check_commands((14, 0x410009))
+                elif bad_fan == 2:
+                    self.check_commands((14, 0x410009), (22, 0xb), (14, 0xc30009))
+                else:
+                    self.check_commands((14, 0x410009), (22, 0xb), (14, 0xc30009),
+                                        (16, 0x4601), (16, 0x5004))
+                self.check_active("0,0,5" if bad_fan == 2 else "70,80,5")
+                self.check_stop()
+
     def test_unsupported_quiet_does_not_change_fans(self):
         self.start(True)
         previous = self.driver.set_supported_profiles((1 << 1) | (1 << 5) | (1 << 6))
@@ -313,6 +352,28 @@ class PowerTransitions(unittest.TestCase):
         finally:
             self.driver.set_cycling(1)
 
+    def check_commands(self, *expected):
+        size = self.driver.copy_commands(self.buf)
+        self.assertEqual(self.buf.raw[:size], b"".join(
+            bytes([method]) + value.to_bytes(8, "little") for method, value in expected))
+
+    def test_turbo_toggle_remembers_ac_profile_after_battery_eco(self):
+        self.driver.set_cycling(0)
+        self.addCleanup(self.driver.set_cycling, 1)
+        for profile in (1, 4):
+            with self.subTest(profile=profile):
+                settings = [20, 30, 6, 70, 80, profile]
+                self.start(True, settings)
+                self.assertEqual(self.driver.hotkey(), 0)
+                self.check_active("70,80,5")
+                self.driver.transition(False, 0, 0, 0)
+                self.driver.transition(True, 0, 0, 0)
+                self.driver.clear_commands()
+                self.assertEqual(self.driver.hotkey(), 0)
+                self.check_commands((22, 0x010b if profile == 1 else 0x040b))
+                self.check_active(f"70,80,{profile}")
+                self.check_stop(settings)
+
     def test_profile_notifications_after_unlock(self):
         self.start(True)
         self.driver.take_notifications()
@@ -336,6 +397,32 @@ class PowerTransitions(unittest.TestCase):
         self.assertGreater(self.driver.store(b"10,20,1,55,60,1"), 0)
         self.driver.transition(True, 0, 0, 0)
         self.assertEqual(self.driver.take_notifications(), 0)
+
+    def test_hotkey_notifies_only_for_lasting_changes(self):
+        for bad_profile, bad_fan, expected, count in (
+                (1, 0, "70,80,5", 0),  # thermal write failed
+                (0, 1, "70,80,5", 0),  # rollback succeeded
+                (2, 1, "0,0,0", 1),    # Quiet survived failed rollback
+                (0, 0, "0,0,0", 1)):
+            with self.subTest(bad_profile=bad_profile, bad_fan=bad_fan):
+                self.start(True)
+                self.driver.take_notifications()
+                self.driver.inject_failures(bad_profile, bad_fan)
+                self.assertEqual(self.driver.hotkey(), -errno.EIO if bad_profile or bad_fan else 0)
+                self.driver.inject_failures(0, 0)
+                self.check_active(expected)
+                self.assertEqual(self.driver.take_notifications(), count)
+                if bad_profile or bad_fan:
+                    self.check_stop()
+        self.start(True, [20, 30, 1, 70, 80, 1])
+        self.driver.take_notifications()
+        previous = self.driver.set_supported_profiles(1 << 1)
+        self.addCleanup(self.driver.set_supported_profiles, previous)
+        self.assertEqual(self.driver.hotkey(), 0)  # only one supported mode
+        self.assertEqual(self.driver.take_notifications(), 0)
+        self.driver.set_supported_profiles(previous)
+        self.assertEqual(self.driver.hotkey(), 0)  # Balanced to Performance
+        self.assertEqual(self.driver.take_notifications(), 1)
 
     def test_pair_write_rollback_and_recovery(self):
         target = b"12,14,1,25,30,4"
