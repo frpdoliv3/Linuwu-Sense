@@ -245,17 +245,24 @@ install_drivers() {
   modprobe "${MODULE_LOAD}" || true
   lsmod | grep -q "${MODULE_LOAD}" && is_loaded=0 || is_loaded=1
 
-  if [ $is_loaded -eq 0 ]; then
-    echo -e "${GREEN}DKMS drivers loaded successfully!${NC}"
-  else
+  if [ $is_loaded -ne 0 ]; then
     echo -e "${RED}Error: Failed to load DKMS drivers!${NC}"
     return 1
   fi
 
-  install_service || return 1
+  if ! install_service; then
+    echo "Driver loaded. Service setup is incomplete and boot files have not been updated." >&2
+    return 1
+  fi
 
-  echo "blacklist ${MODULE_BLACKLIST}" > "${MODULE_BLACKLIST_FILE}"
-  echo "${MODULE_LOAD}" > "${MODULE_LOAD_FILE}"
+  if ! echo "blacklist ${MODULE_BLACKLIST}" > "${MODULE_BLACKLIST_FILE}"; then
+    echo "Failed to write ${MODULE_BLACKLIST_FILE}. The driver and service are running." >&2
+    return 1
+  fi
+  if ! echo "${MODULE_LOAD}" > "${MODULE_LOAD_FILE}"; then
+    echo "Failed to write ${MODULE_LOAD_FILE}. The service is running and ${MODULE_BLACKLIST_FILE} was updated." >&2
+    return 1
+  fi
 
   echo ""
   echo -e "${GREEN}DKMS drivers installed successfully!${NC}"
@@ -270,21 +277,28 @@ install_service() {
     return 1
   fi
 
-  make install-state || return 1
-
-  # Enable and start the service
-  systemctl daemon-reload
-  systemctl enable "${SERVICE_NAME}"
-  systemctl start "${SERVICE_NAME}"
-
-  # Verify service is running
-  if systemctl is-active --quiet ${SERVICE_NAME}; then
-    echo -e "${GREEN}Service installed and service started successfully!${NC}"
-    return 0
-  else
-    echo -e "${RED}Warning: service may not have started correctly. Check status.'${NC}"
+  if ! make install-state; then
+    echo "Failed to install state service files." >&2
     return 1
   fi
+  if ! systemctl daemon-reload; then
+    echo "systemctl daemon-reload failed after installing service files." >&2
+    return 1
+  fi
+  if ! systemctl enable "${SERVICE_NAME}"; then
+    echo "systemctl enable ${SERVICE_NAME} failed after installing service files." >&2
+    return 1
+  fi
+  if ! systemctl start "${SERVICE_NAME}"; then
+    echo "systemctl start ${SERVICE_NAME} failed. The service is enabled." >&2
+    return 1
+  fi
+
+  if ! systemctl is-active --quiet "${SERVICE_NAME}"; then
+    echo "${SERVICE_NAME} is enabled but is not active. Check systemctl status ${SERVICE_NAME}." >&2
+    return 1
+  fi
+  return 0
 }
 
 show_service_status() {
