@@ -162,6 +162,8 @@ uninstall() {
   fi
   echo -e "${YELLOW}Performing uninstall...${NC}"
 
+  bash ./dkms-source.sh check-remove || return 1
+
   # Stop and disable current daemon service
   if systemctl is-active --quiet ${SERVICE_NAME} 2>/dev/null; then
     echo "Stopping current daemon service..."
