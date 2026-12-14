@@ -355,6 +355,18 @@ class LinuwuSenseController:
             print(f"  {profile.stem}")
 
 
+class PerZoneMode(argparse.Action):
+    """Parse four hex colors and one decimal brightness before running actions."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        colors, brightness = values[:4], values[4]
+        if not all(re.fullmatch(r"[a-fA-F0-9]{6}", color) for color in colors):
+            raise argparse.ArgumentError(self, "expected four six-digit hex colors")
+        if not re.fullmatch(r"[0-9]{1,3}", brightness) or int(brightness) > 100:
+            raise argparse.ArgumentError(self, "brightness must be an integer from 0 to 100")
+        setattr(namespace, self.dest, (*colors, int(brightness)))
+
+
 def main():
     """Main function with argument parsing."""
     parser = argparse.ArgumentParser(
@@ -395,7 +407,7 @@ Examples:
                        help='List all saved profiles')
     
     # Fan control
-    parser.add_argument('--fan-speed', nargs=2, type=int, metavar='CPU GPU',
+    parser.add_argument('--fan-speed', nargs=2, type=int, metavar=('CPU', 'GPU'),
                        help='Set CPU and GPU fan speeds (0-100, 0=auto)')
     
     # Battery control
@@ -410,10 +422,10 @@ Examples:
     
     # RGB keyboard control
     parser.add_argument('--four-zone-mode', nargs=7, type=int, 
-                       metavar='MODE SPEED BRIGHTNESS DIRECTION RED GREEN BLUE',
+                       metavar=('MODE', 'SPEED', 'BRIGHTNESS', 'DIRECTION', 'RED', 'GREEN', 'BLUE'),
                        help='Set four-zone RGB mode (0-7, 0-9, 0-100, 0-2, 0-255, 0-255, 0-255)')
-    parser.add_argument('--per-zone-mode', nargs=5, 
-                       metavar='ZONE1 ZONE2 ZONE3 ZONE4 BRIGHTNESS',
+    parser.add_argument('--per-zone-mode', nargs=5, action=PerZoneMode,
+                       metavar=('ZONE1', 'ZONE2', 'ZONE3', 'ZONE4', 'BRIGHTNESS'),
                        help='Set per-zone colors (hex colors, 0-100 brightness)')
     
     # Miscellaneous controls
@@ -538,7 +550,7 @@ Examples:
     
     if args.per_zone_mode:
         zone1, zone2, zone3, zone4, brightness = args.per_zone_mode
-        if controller.set_per_zone_mode(zone1, zone2, zone3, zone4, int(brightness)):
+        if controller.set_per_zone_mode(zone1, zone2, zone3, zone4, brightness):
             print(f"Per-zone mode set: zones={zone1},{zone2},{zone3},{zone4}, brightness={brightness}%")
         else:
             print("Failed to set per-zone mode")
