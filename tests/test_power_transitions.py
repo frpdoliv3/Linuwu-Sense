@@ -29,7 +29,7 @@ def build_driver(directory):
         declarations("acer_profiles[]", "anv15_ec_profile_init("),
         declarations("acer_predator_v4_platform_profile_get(",
                      "acer_predator_v4_platform_profile_probe("),
-        declarations("acer_thermal_profile_change(", "acer_kbd_dock_state_to_sw_tablet_mode("),
+        declarations("profile_supported(int id);", "acer_kbd_dock_state_to_sw_tablet_mode("),
         declarations("cpu_fan_speed =", "DEVICE_ATTR_ADMIN_RW(power_profiles)"),
     ]
     (directory / "power_callbacks.h").write_text("\n".join(callbacks))
@@ -226,6 +226,36 @@ class PowerTransitions(unittest.TestCase):
             self.check_active("70,80,5")
         finally:
             self.driver.set_supported_profiles(previous)
+
+    def test_mode_key_skips_gaps_and_wraps(self):
+        for on_ac, supported, cycle in (
+            (True, (6, 1, 5), (1, 5, 1)),
+            (True, (6, 0, 1, 4, 5), (1, 4, 5, 0, 1)),
+            (False, (6, 0, 1, 4, 5), (1, 6, 1)),
+            (True, (1,), (1, 1)),
+            (False, (6,), (6, 6)),
+        ):
+            with self.subTest(on_ac=on_ac, supported=supported):
+                self.start(on_ac, [20, 30, cycle[0], 70, 80, cycle[0]])
+                previous = self.driver.set_supported_profiles(sum(1 << x for x in supported))
+                try:
+                    for expected in cycle[1:]:
+                        self.assertEqual(self.driver.hotkey(), 0)
+                        self.assertEqual(self.driver.active(self.buf), expected)
+                    if len(supported) == 1:
+                        self.assertEqual(self.buf.value.strip(), b"70,80" if on_ac else b"20,30")
+                finally:
+                    self.driver.set_supported_profiles(previous)
+
+    def test_turbo_toggle_is_separate_from_cycle(self):
+        self.start(True, [20, 30, 6, 70, 80, 1])
+        self.driver.set_cycling(0)
+        try:
+            for expected in (5, 1):
+                self.assertEqual(self.driver.hotkey(), 0)
+                self.assertEqual(self.driver.active(self.buf), expected)
+        finally:
+            self.driver.set_cycling(1)
 
     def test_pair_write_rollback_and_recovery(self):
         target = b"12,14,1,25,30,4"

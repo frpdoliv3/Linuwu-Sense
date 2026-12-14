@@ -2672,110 +2672,73 @@ static struct quirk_entry quirk_acer_nitro = {
      return 0;
  }
  
+ static bool profile_supported(int id);
+
+ static int next_thermal_profile(bool on_ac, int current_id)
+ {
+     static const u8 ac[] = {
+         ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET,
+         ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED,
+         ACER_PREDATOR_V4_THERMAL_PROFILE_PERFORMANCE,
+         ACER_PREDATOR_V4_THERMAL_PROFILE_TURBO,
+     };
+     static const u8 battery[] = {
+         ACER_PREDATOR_V4_THERMAL_PROFILE_ECO,
+         ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED,
+     };
+     const u8 *cycle = on_ac ? ac : battery;
+     int count = on_ac ? ARRAY_SIZE(ac) : ARRAY_SIZE(battery);
+     int start = 0;
+
+     /* A supply change may leave us outside the new cycle. */
+     for (int i = 0; i < count; i++) {
+         if (cycle[i] == current_id) {
+             start = i + 1;
+             break;
+         }
+     }
+     for (int i = 0; i < count; i++) {
+         int id = cycle[(start + i) % count];
+
+         if (profile_supported(id))
+             return id;
+     }
+     return -EOPNOTSUPP;
+ }
+
  static int acer_thermal_profile_change(void)
  {
+     enum platform_profile_option profile;
+     int on_ac, current_id, next, err;
+
      guard(mutex)(&power_state_lock);
+     on_ac = acer_is_on_ac_power();
+     if (on_ac < 0)
+         return on_ac;
+     err = acer_predator_v4_platform_profile_get(NULL, &profile);
+     if (err)
+         return err;
+     current_id = acer_profile_id(profile);
+     if (current_id < 0)
+         return current_id;
 
-     /*
-      * This mode key can rotate each mode or toggle turbo mode.
-      * On battery, only ECO and BALANCED mode are available.
-      */
-     if (quirks->predator_v4 || quirks->nitro_sense || quirks->nitro_v4) {
-         u8 current_tp;
-         int tp, err;
-         int on_AC;
-
-         if (quirks->ec_mmio_profile) {
-             enum platform_profile_option cur_profile, next_profile;
-
-             on_AC = acer_is_on_ac_power();
-             if (on_AC < 0)
-                 return on_AC;
-
-             err = anv15_ec_profile_get(&cur_profile);
-             if (err)
-                 return err;
-             if (!on_AC) {
-                 next_profile = cur_profile == PLATFORM_PROFILE_LOW_POWER
-                     ? PLATFORM_PROFILE_BALANCED
-                     : PLATFORM_PROFILE_LOW_POWER;
-             } else if (cycle_gaming_thermal_profile) {
-                 switch (cur_profile) {
-                 case PLATFORM_PROFILE_LOW_POWER:
-                 case PLATFORM_PROFILE_PERFORMANCE:
-                     next_profile = PLATFORM_PROFILE_QUIET;
-                     break;
-                 case PLATFORM_PROFILE_QUIET:
-                     next_profile = PLATFORM_PROFILE_BALANCED;
-                     break;
-                 case PLATFORM_PROFILE_BALANCED:
-                     next_profile = PLATFORM_PROFILE_BALANCED_PERFORMANCE;
-                     break;
-                 default:
-                     next_profile = PLATFORM_PROFILE_PERFORMANCE;
-                     break;
-                 }
-             } else {
-                 next_profile = cur_profile == PLATFORM_PROFILE_PERFORMANCE
-                     ? anv15_ec_last_non_turbo_profile
-                     : PLATFORM_PROFILE_PERFORMANCE;
-             }
-
-             return select_thermal_profile(on_AC, acer_profile_id(next_profile));
-         }
-
-         err = WMID_gaming_get_misc_setting(ACER_WMID_MISC_SETTING_PLATFORM_PROFILE, &current_tp);
-         if (err)
-             return err;
-         /* Check power source */
-         on_AC = acer_is_on_ac_power();
-         if (on_AC < 0)
-             return on_AC;
-         
-         /* On AC - define next profile transitions */
-         if (!on_AC) {
-            if (current_tp == ACER_PREDATOR_V4_THERMAL_PROFILE_ECO)
-                tp = ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED;
-            else
-                tp = ACER_PREDATOR_V4_THERMAL_PROFILE_ECO;
-        } else {
-            switch (current_tp) {
-            case ACER_PREDATOR_V4_THERMAL_PROFILE_TURBO:
-                tp = cycle_gaming_thermal_profile
-                     ? ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET
-                     : last_non_turbo_profile;
-                break;
-            case ACER_PREDATOR_V4_THERMAL_PROFILE_PERFORMANCE:
-                tp = (acer_predator_v4_max_perf == current_tp)
-                     ? last_non_turbo_profile
-                     : acer_predator_v4_max_perf;
-                break;
-            case ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED:
-                tp = cycle_gaming_thermal_profile
-                     ? ACER_PREDATOR_V4_THERMAL_PROFILE_PERFORMANCE
-                     : acer_predator_v4_max_perf;
-                break;
-            case ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET:
-                tp = cycle_gaming_thermal_profile
-                     ? ACER_PREDATOR_V4_THERMAL_PROFILE_BALANCED
-                     : acer_predator_v4_max_perf;
-                break;
-            case ACER_PREDATOR_V4_THERMAL_PROFILE_ECO:
-                tp = cycle_gaming_thermal_profile
-                     ? ACER_PREDATOR_V4_THERMAL_PROFILE_QUIET
-                     : acer_predator_v4_max_perf;
-                break;
-            default:
-                return -EOPNOTSUPP;
-            }
-        }
- 
-         return select_thermal_profile(on_AC, tp);
+     if (!on_ac || cycle_gaming_thermal_profile) {
+         next = next_thermal_profile(on_ac, current_id);
+     } else if (quirks->ec_mmio_profile) {
+         next = profile == PLATFORM_PROFILE_PERFORMANCE ?
+                acer_profile_id(anv15_ec_last_non_turbo_profile) :
+                ACER_PREDATOR_V4_THERMAL_PROFILE_TURBO;
+     } else {
+         next = current_id == acer_predator_v4_max_perf ?
+                last_non_turbo_profile : acer_predator_v4_max_perf;
      }
- 
-     return 0;
+     if (next < 0)
+         return -EOPNOTSUPP;
+     if (next == current_id)
+         return 0;
+     return select_thermal_profile(on_ac, next);
  }
- 
+
  /*
   * Switch series keyboard dock status
   */
