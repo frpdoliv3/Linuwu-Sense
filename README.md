@@ -83,6 +83,8 @@ For manual module reloads, stop the service before unloading and start it after 
 
 On supported models the root-only `power_profiles` sysfs control contains two comma-separated triplets, battery first, then AC. Each triplet contains the CPU fan percentage, GPU fan percentage and firmware profile ID. The keyboard's read-only `active_mode` selects `four_zone_mode` or `per_zone_mode`.
 
+The state service uses the root-only, write-only `restore_four_zone_mode` control to replay validated WMI effects from legacy files and JSON. It accepts the same seven fields as `four_zone_mode` and preserves saved values in fields that interactive writes normally clear. The HID backend keeps its existing mode handling.
+
 Named CLI profiles (`--save-profile NAME` and `--load-profile NAME`) store only the active keyboard mode. If an older JSON profile contains both lighting controls, remove the inactive one or add an `active_mode` field set to `four_zone_mode` or `per_zone_mode`. The CLI rejects ambiguous profiles before changing any settings.
 
 If a power switch fails, `power_profiles` keeps the last valid settings for each power source. The active settings can differ until the driver successfully applies a profile again. Manual changes update only the affected settings, including automatic fan control when selecting Quiet or Eco.

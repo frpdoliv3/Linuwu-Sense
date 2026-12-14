@@ -4320,7 +4320,8 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out)
      return sprintf(buf, "%d,%d,%d,%d,%d,%d,%d\n",output.gmOutput[0],output.gmOutput[1],output.gmOutput[2],output.gmOutput[4],output.gmOutput[5],output.gmOutput[6],output.gmOutput[7]);
  }
  
- static ssize_t four_zoned_rgb_kb_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count) {
+ static ssize_t write_four_zone_effect(const char *buf, size_t count, bool restore)
+ {
      acpi_status status;
  
      static const u8 limits[] = { 7, 9, 100, 2, 255, 255, 255 };
@@ -4341,39 +4342,17 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out)
      if ((mode == 3 || mode == 4) && !direction)
          return -EINVAL;
 
-     switch (mode) {
-         case 0x0:  // Static mode: Ignore speed and direction
+     /* Upstream replays the seven validated WMI fields as saved. Only
+      * interactive input and HID use the mode-specific input defaults. */
+     if (!restore || quirks->nitro_hid_kb) {
+         if (mode == 0 || (mode == 1 && !quirks->an515_58_rgb_fix))
              speed = 0;
+         if (mode != 3 && mode != 4)
              direction = 0;
-             break;
-         case 0x1:  // Breathing mode: keep speed when the AN515-58 fix is active
-             if (!quirks->an515_58_rgb_fix)
-                 speed = 0;
-             direction = 0;
-             break;
-         case 0x2:  // Neon mode: Ignore red, green, blue, and direction
-             red = 0;
-             green = 0;
-             blue = 0;
-             direction = 0;
-             break;
-         case 0x3:  // Wave mode: Ignore red, green, and blue
-             red = 0;
-             green = 0;
-             blue = 0;
-             break;
-         case 0x4:  // Shifting mode: No restrictions (all values allowed)
-             break;
-         case 0x5: /* Zoom */
-         case 0x6: /* Meteor */
-         case 0x7: /* Twinkling */
-             direction = 0;
-             break;
-         default:
-             pr_err("Invalid mode value.\n");
-             return -EINVAL;
+         if (mode == 2 || mode == 3)
+             red = green = blue = 0;
      }
- 
+
      guard(mutex)(&kb_lock);
      status = set_kb_status(mode,speed,brightness,direction,red,green,blue);
      if (ACPI_FAILURE(status)) {
@@ -4389,6 +4368,19 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out)
  
      return count;
  }
+
+ static ssize_t four_zoned_rgb_kb_store(struct device *dev, struct device_attribute *attr,
+                                        const char *buf, size_t count)
+ {
+     return write_four_zone_effect(buf, count, false);
+ }
+
+ static ssize_t restore_four_zone_mode_store(struct device *dev, struct device_attribute *attr,
+                                             const char *buf, size_t count)
+ {
+     return write_four_zone_effect(buf, count, true);
+ }
+ static DEVICE_ATTR_WO(restore_four_zone_mode);
  
  
  /* Per Zone Mode */
@@ -4587,6 +4579,7 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out)
  static struct device_attribute per_zoned_rgb_mode = __ATTR(per_zone_mode, 0644, per_zoned_rgb_kb_show, per_zoned_rgb_kb_store);
  static struct attribute *four_zoned_kb_attrs[] = {
      &dev_attr_active_mode.attr,
+     &dev_attr_restore_four_zone_mode.attr,
      &four_zoned_rgb_mode.attr,
      &per_zoned_rgb_mode.attr,
      NULL

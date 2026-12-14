@@ -18,6 +18,7 @@ RUNTIME = Path("/run/linuwu-sense")
 LEGACY = Path("/etc")
 POWER = "power_profiles"
 EFFECT = "four_zone_mode"
+RESTORE_EFFECT = "restore_four_zone_mode"
 ZONES = "per_zone_mode"
 KEYBOARD = (EFFECT, ZONES)
 
@@ -106,6 +107,10 @@ def atomic_save(path, attribute, values):
 
 def write_control(directory, attribute, values):
     payload = encode(attribute, values).encode("ascii")
+    # Older drivers only expose the interactive control. Never retry a
+    # rejected restore through that control after a firmware error.
+    if attribute == EFFECT and (directory / RESTORE_EFFECT).exists():
+        attribute = RESTORE_EFFECT
     # sysfs expects a single complete write per transaction.
     with (directory / attribute).open("wb", buffering=0) as f:
         if f.write(payload) != len(payload):
