@@ -31,6 +31,7 @@ class ProfileTests(unittest.TestCase):
         self.cli.NITRO_SENSE_PATH = self.root / "nitro_sense"
         self.cli.FOUR_ZONED_KB_PATH = self.keyboard
         self.controller = self.cli.LinuwuSenseController()
+        self.cli.CONFIG_DIR.mkdir(parents=True)
         self.profile = self.cli.CONFIG_DIR / "test.json"
         output = contextlib.redirect_stdout(io.StringIO())
         output.__enter__()

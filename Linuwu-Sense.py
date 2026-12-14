@@ -24,7 +24,6 @@ from typing import Optional, Dict, Any
 
 # Configuration
 CONFIG_DIR = Path.home() / ".config" / "linuwu-sense" / "saved_profiles"
-CONFIG_DIR.mkdir(parents=True, exist_ok=True)
 
 # Sysfs paths - these will be detected automatically
 PREDATOR_SENSE_PATH = "/sys/module/linuwu_sense/drivers/platform:acer-wmi/acer-wmi/predator_sense"
@@ -296,6 +295,7 @@ class LinuwuSenseController:
             profile_path = CONFIG_DIR / f"{name}.json"
             if profile_path.parent != CONFIG_DIR:
                 raise ValueError("Expected a profile name in saved_profiles")
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
             tmp = tempfile.NamedTemporaryFile(mode="w", dir=CONFIG_DIR, delete=False)
             try:
                 with tmp:
@@ -483,13 +483,11 @@ Examples:
         return
     
     # Handle profile operations
-    if args.save_profile:
-        controller.save_profile(args.save_profile)
-        return
+    if args.save_profile is not None:
+        return 0 if controller.save_profile(args.save_profile) else 1
     
-    if args.load_profile:
-        controller.load_profile(args.load_profile)
-        return
+    if args.load_profile is not None:
+        return 0 if controller.load_profile(args.load_profile) else 1
     
     # Handle fan speed
     if args.fan_speed:
@@ -605,4 +603,4 @@ Examples:
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
