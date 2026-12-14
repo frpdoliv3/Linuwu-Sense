@@ -10,10 +10,9 @@ REAL_USER := $(shell echo $${SUDO_USER:-$$(whoami)})
 REAL_HOME := $(shell getent passwd $(REAL_USER) | cut -d: -f6)
 PKGVER  := $(shell sed -n 's/^PACKAGE_VERSION="\([0-9.]*\)"$$/\1/p' dkms.conf)
 
-all:
-	$(MAKE) --no-print-directory -f "$(KDIR)/Makefile" M="$(PWD)" modules
-
-	# --- auto sign block ---
+# Only standalone builds sign here. DKMS signs after stripping the module.
+.PHONY: all build-module
+all: build-module
 	# Check if keys exist before attempting to sign
 	@if [ -f "$(HOME)/module-signing/MOK.priv" ] && [ -f "$(HOME)/module-signing/MOK.der" ]; then \
 	if [ -x "/lib/modules/$(KVER)/build/scripts/sign-file" ]; then \
@@ -32,7 +31,9 @@ all:
 	else \
 	echo "MOK keys not found in ~/module-signing/. Skipping module signing (Common for non-Secure Boot)."; \
 	fi
-	# --- end auto sign block ---
+
+build-module:
+	$(MAKE) --no-print-directory -f "$(KDIR)/Makefile" M="$(PWD)" modules
 
 # This target also changes boot configuration and reloads the live driver.
 # Check before stopping services, removing any build or blacklisting acer_wmi.
