@@ -2695,14 +2695,14 @@ static struct quirk_entry quirk_acer_nitro = {
      return -EOPNOTSUPP;
  }
 
- static int select_hotkey_profile(bool on_ac, int previous, int id);
+ static int select_hotkey_profile(bool on_ac, int previous, int id, bool *changed);
+ static void notify_profile_change(void);
 
- static int acer_thermal_profile_change(void)
+ static int acer_thermal_profile_change_locked(bool *changed)
  {
      enum platform_profile_option profile;
      int on_ac, current_id, next, err;
 
-     guard(mutex)(&power_state_lock);
      on_ac = acer_is_on_ac_power();
      if (on_ac < 0)
          return on_ac;
@@ -2727,7 +2727,21 @@ static struct quirk_entry quirk_acer_nitro = {
          return -EOPNOTSUPP;
      if (next == current_id)
          return 0;
-     return select_hotkey_profile(on_ac, current_id, next);
+     return select_hotkey_profile(on_ac, current_id, next, changed);
+ }
+
+ static int acer_thermal_profile_change(void)
+ {
+     bool changed = false;
+     int err;
+
+     mutex_lock(&power_state_lock);
+     err = acer_thermal_profile_change_locked(&changed);
+     mutex_unlock(&power_state_lock);
+     /* A failed fan command and rollback can leave a new profile live. */
+     if (changed)
+         notify_profile_change();
+     return err;
  }
 
  /*
@@ -3037,8 +3051,8 @@ static struct quirk_entry quirk_acer_nitro = {
          if (return_value.key_num == 0x4  && !has_cap(ACER_CAP_NITRO_SENSE_V4))
              acer_toggle_turbo();
          if ((return_value.key_num == 0x5 || (return_value.key_num == 0x4 && has_cap(ACER_CAP_NITRO_SENSE_V4))) &&
-             platform_profile_support && !acer_thermal_profile_change())
-             platform_profile_notify(platform_profile_device);
+             platform_profile_support)
+             acer_thermal_profile_change();
          break;
      case WMID_AC_EVENT:
          if (has_cap(ACER_CAP_PREDATOR_SENSE | ACER_CAP_NITRO_SENSE_V4) &&
@@ -3671,14 +3685,12 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
          return err;
      /* A fan failure can leave the new thermal profile live. A later retry
       * will already see it, so report the change on this attempt. */
-     if (changed)
-         *changed = !old || old->thermal_profile != state->thermal_profile;
+     *changed = !old || old->thermal_profile != state->thermal_profile;
      if (ACPI_FAILURE(acer_set_fan_speed(state->cpu_fan_speed, state->gpu_fan_speed))) {
          /* A power change may have made the previous profile illegal. */
          if (old && valid_power_state(old, on_ac) &&
              !write_thermal_profile(old->thermal_profile)) {
-             if (changed)
-                 *changed = false;
+             *changed = false;
              if (ACPI_SUCCESS(acer_set_fan_speed(old->cpu_fan_speed, old->gpu_fan_speed)))
                  return -EIO;
          }
@@ -3732,16 +3744,19 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
 
  /* The mode key and power transitions use the opposite, profile-first
   * order. Reuse the profile read that selected the next mode. */
- static int select_hotkey_profile(bool on_ac, int previous, int id)
+ static int select_hotkey_profile(bool on_ac, int previous, int id, bool *changed)
  {
      struct acer_predator_state target = { .thermal_profile = id };
      struct acer_predator_state old = { .thermal_profile = previous };
      int err;
 
-     if (!profile_resets_fans(id))
-         return select_thermal_profile(on_ac, id);
+     if (!profile_resets_fans(id)) {
+         err = select_thermal_profile(on_ac, id);
+         *changed = !err;
+         return err;
+     }
      read_fan_state(&old);
-     err = apply_power_state(&target, on_ac, &old, NULL);
+     err = apply_power_state(&target, on_ac, &old, changed);
      if (!err)
          remember_profile_change(on_ac, id);
      return err;

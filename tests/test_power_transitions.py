@@ -398,6 +398,32 @@ class PowerTransitions(unittest.TestCase):
         self.driver.transition(True, 0, 0, 0)
         self.assertEqual(self.driver.take_notifications(), 0)
 
+    def test_hotkey_notifies_only_for_lasting_changes(self):
+        for bad_profile, bad_fan, expected, count in (
+                (1, 0, "70,80,5", 0),  # thermal write failed
+                (0, 1, "70,80,5", 0),  # rollback succeeded
+                (2, 1, "0,0,0", 1),    # Quiet survived failed rollback
+                (0, 0, "0,0,0", 1)):
+            with self.subTest(bad_profile=bad_profile, bad_fan=bad_fan):
+                self.start(True)
+                self.driver.take_notifications()
+                self.driver.inject_failures(bad_profile, bad_fan)
+                self.assertEqual(self.driver.hotkey(), -errno.EIO if bad_profile or bad_fan else 0)
+                self.driver.inject_failures(0, 0)
+                self.check_active(expected)
+                self.assertEqual(self.driver.take_notifications(), count)
+                if bad_profile or bad_fan:
+                    self.check_stop()
+        self.start(True, [20, 30, 1, 70, 80, 1])
+        self.driver.take_notifications()
+        previous = self.driver.set_supported_profiles(1 << 1)
+        self.addCleanup(self.driver.set_supported_profiles, previous)
+        self.assertEqual(self.driver.hotkey(), 0)  # only one supported mode
+        self.assertEqual(self.driver.take_notifications(), 0)
+        self.driver.set_supported_profiles(previous)
+        self.assertEqual(self.driver.hotkey(), 0)  # Balanced to Performance
+        self.assertEqual(self.driver.take_notifications(), 1)
+
     def test_pair_write_rollback_and_recovery(self):
         target = b"12,14,1,25,30,4"
         for rollback_fails in (False, True):
