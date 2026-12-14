@@ -257,6 +257,30 @@ class PowerTransitions(unittest.TestCase):
         finally:
             self.driver.set_cycling(1)
 
+    def test_profile_notifications_after_unlock(self):
+        self.start(True)
+        self.driver.take_notifications()
+        self.driver.transition(False, 0, 0, 0)
+        self.assertEqual(self.driver.take_notifications(), 1)
+        self.driver.transition(False, 0, 0, 0)
+        self.driver.transition(True, 0, 0, 1)
+        self.assertEqual(self.driver.take_notifications(), 0)
+        self.driver.transition(True, 0, 0, 0)
+        self.assertEqual(self.driver.take_notifications(), 1)
+        self.assertGreater(self.driver.store(b"10,20,1,55,60,5"), 0)
+        self.assertEqual(self.driver.take_notifications(), 0)
+        self.driver.inject_failures(1, 0)
+        self.assertEqual(self.driver.store(b"10,20,1,55,60,4"), -errno.EIO)
+        self.assertEqual(self.driver.take_notifications(), 0)
+        self.driver.inject_failures(0, 0)
+        self.assertGreater(self.driver.store(b"10,20,1,55,60,4"), 0)
+        self.assertEqual(self.driver.take_notifications(), 1)
+        self.driver.transition(False, 0, 0, 0)
+        self.assertEqual(self.driver.take_notifications(), 1)
+        self.assertGreater(self.driver.store(b"10,20,1,55,60,1"), 0)
+        self.driver.transition(True, 0, 0, 0)
+        self.assertEqual(self.driver.take_notifications(), 0)
+
     def test_pair_write_rollback_and_recovery(self):
         target = b"12,14,1,25,30,4"
         for rollback_fails in (False, True):
