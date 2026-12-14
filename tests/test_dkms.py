@@ -157,6 +157,41 @@ esac
         self.stub("modprobe", 'echo "$0 $*" >> calls; echo "modprobe $*" >> reloads; mkdir -p "loaded/$1"')
         self.stub("rmmod", 'echo "rmmod $*" >> calls; rmdir "loaded/$1"')
 
+    def test_busy_module_aborts_both_installers_and_restores_service(self):
+        self.live_installer()
+        driver = self.root / "loaded/linuwu_sense"
+        driver.mkdir(parents=True)
+        (self.root / "active").touch()
+        build = self.root / "modules" / os.uname().release / "build"
+        build.mkdir(parents=True)
+        (build / "Makefile").touch()
+        self.stub("rmmod", "exit 1")
+        script = Path("install.sh").read_text().split("# Run main function")[0]
+        (self.root / "install.sh").write_text(script + """
+check_root() { :; }
+check_dependencies() { :; }
+backup_existing() { :; }
+install_dkms_module() { :; }
+setup_systemd_service() { echo install-state >> calls; }
+setup_permissions() { :; }
+verify_installation() { :; }
+main
+""")
+        for command in (("make", "install"), ("bash", "./install.sh")):
+            result = self.execute(*command, success=False)
+            self.assertIn("Could not unload linuwu_sense", result.stderr)
+            calls = self.log.read_text()
+            self.assertIn("stop linuwu_sense.service", calls)
+            self.assertIn("start linuwu_sense.service", calls)
+            self.assertNotIn("install-state", calls)
+            self.assertFalse((self.root / "reloads").exists())
+            self.assertFalse(self.blacklist.exists())
+            self.log.unlink()
+        driver.rmdir()
+        self.execute("bash", "./install.sh")
+        self.assertIn("install-state", self.log.read_text())
+        self.assertTrue(driver.is_dir())
+
     def test_failed_first_install_keeps_stock_driver(self):
         self.live_installer()
         stock = self.root / "loaded/acer_wmi"

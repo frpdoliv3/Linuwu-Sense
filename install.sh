@@ -114,29 +114,6 @@ backup_existing() {
     fi
 }
 
-# Function to unload conflicting modules
-unload_conflicting_modules() {
-    print_status "Unloading conflicting modules..."
-    
-    if systemctl is-active --quiet "$SERVICE_NAME"; then
-        systemctl stop "$SERVICE_NAME"
-    fi
-
-    # Unload acer_wmi if loaded
-    if lsmod | grep -q "acer_wmi"; then
-        print_status "Unloading acer_wmi module..."
-        modprobe -r acer_wmi 2>/dev/null || true
-    fi
-    
-    # Unload linuwu_sense if loaded
-    if lsmod | grep -q "$MODULE_NAME"; then
-        print_status "Unloading existing $MODULE_NAME module..."
-        modprobe -r "$MODULE_NAME" 2>/dev/null || true
-    fi
-    
-    print_success "Conflicting modules unloaded"
-}
-
 # Function to install DKMS module
 install_dkms_module() {
     print_status "Installing DKMS module..."
@@ -146,25 +123,6 @@ install_dkms_module() {
     dkms install "$PACKAGE_NAME/$PACKAGE_VERSION"
     
     print_success "DKMS module installed successfully"
-}
-
-# Function to configure module loading
-configure_module_loading() {
-    print_status "Configuring module loading..."
-    
-    # Create blacklist for acer_wmi
-    cat > /etc/modprobe.d/blacklist-acer_wmi.conf << EOF
-# Blacklist acer_wmi to prevent conflicts with linuwu_sense
-blacklist acer_wmi
-EOF
-    
-    # Create modules-load.d configuration
-    cat > /etc/modules-load.d/$MODULE_NAME.conf << EOF
-# Load linuwu_sense module at boot
-$MODULE_NAME
-EOF
-    
-    print_success "Module loading configured"
 }
 
 # Function to setup systemd service
@@ -248,23 +206,6 @@ EOF
     fi
 }
 
-# Function to load the module
-load_module() {
-    print_status "Loading $MODULE_NAME module..."
-    
-    modprobe "$MODULE_NAME"
-    
-    # Wait a moment for module to initialize
-    sleep 2
-    
-    if lsmod | grep -q "$MODULE_NAME"; then
-        print_success "Module loaded successfully"
-    else
-        print_error "Failed to load module"
-        exit 1
-    fi
-}
-
 # Function to verify installation
 verify_installation() {
     print_status "Verifying installation..."
@@ -331,10 +272,8 @@ main() {
     bash ./dkms-source.sh check
     backup_existing
     make dkms-add
-    unload_conflicting_modules
     install_dkms_module
-    configure_module_loading
-    load_module
+    bash ./activate-driver.sh
     setup_systemd_service
     setup_permissions
     verify_installation
