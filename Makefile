@@ -85,14 +85,7 @@ uninstall:
 	@sudo modprobe acer_wmi
 	@echo "Removing Linuwu-Sense control script..."
 	@sudo rm -f /usr/local/bin/linuwu-sense
-	@echo "Removing current user from linuwu_sense group if exists..."
-	@if getent group linuwu_sense >/dev/null; then \
-		sudo gpasswd -d $(REAL_USER) linuwu_sense || true; \
-		sudo groupdel linuwu_sense || true; \
-	else \
-		echo "Group linuwu_sense does not exist."; \
-	fi
-	@sudo rm -f /etc/tmpfiles.d/$(MODNAME).conf
+	@echo "Leaving existing groups and tmpfiles policy unchanged."
 	@sudo rm -f $(MDIR)/$(MODNAME).ko
 	sudo make dkms-remove
 	@sudo depmod -a
