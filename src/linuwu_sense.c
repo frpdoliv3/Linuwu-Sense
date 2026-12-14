@@ -1572,39 +1572,44 @@ static struct quirk_entry quirk_acer_nitro = {
  /*
   * New interface (The WMID interface)
   */
- static acpi_status
- WMI_execute_u32(u32 method_id, u32 in, u32 *out)
+ /* Commands without output may return nothing. Never treat a missing
+  * query result as a successful read of zero. */
+ static acpi_status acer_decode_wmi_result(const union acpi_object *obj, u64 *out)
  {
-     struct acpi_buffer input = { (acpi_size) sizeof(u32), (void *)(&in) };
-     struct acpi_buffer result = { ACPI_ALLOCATE_BUFFER, NULL };
-     union acpi_object *obj;
-     u32 tmp = 0;
-     acpi_status status;
- 
-     status = wmi_evaluate_method(WMID_GUID1, 0, method_id, &input, &result);
- 
-     if (ACPI_FAILURE(status))
-         return status;
- 
-     obj = (union acpi_object *) result.pointer;
-     if (obj) {
-         if (obj->type == ACPI_TYPE_BUFFER &&
-             (obj->buffer.length == sizeof(u32) ||
-             obj->buffer.length == sizeof(u64))) {
-             tmp = *((u32 *) obj->buffer.pointer);
-         } else if (obj->type == ACPI_TYPE_INTEGER) {
-             tmp = (u32) obj->integer.value;
-         }
+     if (!obj)
+         return AE_ERROR;
+     if (obj->type == ACPI_TYPE_INTEGER) {
+         *out = obj->integer.value;
+         return AE_OK;
      }
- 
-     if (out)
-         *out = tmp;
- 
+     if (obj->type != ACPI_TYPE_BUFFER || !obj->buffer.pointer)
+         return AE_ERROR;
+     if (obj->buffer.length == sizeof(u32))
+         *out = get_unaligned_le32(obj->buffer.pointer);
+     else if (obj->buffer.length == sizeof(u64))
+         *out = get_unaligned_le64(obj->buffer.pointer);
+     else
+         return AE_ERROR;
+     return AE_OK;
+ }
+
+ static acpi_status WMI_execute_u32(u32 method_id, u32 in, u32 *out)
+ {
+     struct acpi_buffer input = { sizeof(in), &in };
+     struct acpi_buffer result = { ACPI_ALLOCATE_BUFFER, NULL };
+     acpi_status status;
+     u64 value;
+
+     status = wmi_evaluate_method(WMID_GUID1, 0, method_id, &input, &result);
+     if (ACPI_SUCCESS(status) && out) {
+         status = acer_decode_wmi_result(result.pointer, &value);
+         if (ACPI_SUCCESS(status))
+             *out = (u32)value;
+     }
      kfree(result.pointer);
- 
      return status;
  }
- 
+
  static acpi_status WMID_get_u32(u32 *value, u32 cap)
  {
      acpi_status status;
@@ -1858,27 +1863,6 @@ static struct quirk_entry quirk_acer_nitro = {
   * WMID ApgeAction interface
   */
  
- /* Commands without output may return nothing. Never treat a missing
-  * query result as a successful read of zero. */
- static acpi_status acer_decode_wmi_result(const union acpi_object *obj, u64 *out)
- {
-     if (!obj)
-         return AE_ERROR;
-     if (obj->type == ACPI_TYPE_INTEGER) {
-         *out = obj->integer.value;
-         return AE_OK;
-     }
-     if (obj->type != ACPI_TYPE_BUFFER || !obj->buffer.pointer)
-         return AE_ERROR;
-     if (obj->buffer.length == sizeof(u32))
-         *out = get_unaligned_le32(obj->buffer.pointer);
-     else if (obj->buffer.length == sizeof(u64))
-         *out = get_unaligned_le64(obj->buffer.pointer);
-     else
-         return AE_ERROR;
-     return AE_OK;
- }
-
  static acpi_status acer_wmi_execute_u64(const char *guid, u32 method, u64 in, u64 *out)
  {
      struct acpi_buffer input = { sizeof(in), &in };
