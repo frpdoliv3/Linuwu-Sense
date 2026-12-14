@@ -113,9 +113,7 @@ install:
 	@command -v dkms >/dev/null 2>&1 || { echo "dkms not found. Install it first (e.g. sudo pacman -S dkms linux-lts-headers)."; exit 1; }
 	@test -x /usr/bin/python3 || { echo "Python 3 is required for state persistence."; exit 1; }
 	@test -f "$(KDIR)/Makefile" || { echo "Missing kernel headers for $(KVER)" >&2; exit 1; }
-	sudo make dkms-add
-	sudo dkms build -m $(MODNAME) -v $(PKGVER) -k $(KVER)
-	sudo dkms install -m $(MODNAME) -v $(PKGVER) -k $(KVER)
+	sudo bash ./dkms-source.sh install
 	sudo bash ./activate-driver.sh
 	@sleep 2
 	@sudo make install-state

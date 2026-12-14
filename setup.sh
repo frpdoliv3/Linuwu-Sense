@@ -156,9 +156,15 @@ uninstall() {
   local is_loaded
   local exit_code
 
-  if [ "${CURRENT_VERSION}" == "None" ]; then
-    echo -e "${YELLOW}There is no current installation, skipping...${NC}"
+  if bash ./dkms-source.sh registered; then
+    CURRENT_VERSION="${MODULE_VERSION}"
+  elif [[ $? == 1 ]]; then
+    # Also cancel an interrupted migration with no remaining registration.
+    make dkms-remove || return 1
+    CURRENT_VERSION="None"
     return 0
+  else
+    return 1
   fi
   echo -e "${YELLOW}Performing uninstall...${NC}"
 
@@ -223,9 +229,8 @@ install_drivers() {
 
   echo -e "${YELLOW}Installing DKMS drivers...${NC}"
 
-  make dkms-add || return 1
+  bash ./dkms-source.sh install || return 1
   CURRENT_VERSION="${MODULE_VERSION}"
-  dkms install -m "${MODULE_NAME}" -v "${MODULE_VERSION}" || return 1
 
   echo ""
   echo -e "${RED}****             ATTENTION!!!            ****${NC}"
@@ -326,7 +331,7 @@ perform_install() {
 
   bash ./dkms-source.sh check || return 1
 
-  # Keep the DKMS registrations until dkms-add has recorded their kernels.
+  # Keep the DKMS registrations until the installer has recorded their kernels.
   if [ "$is_update" = true ]; then
     result=0
   else

@@ -11,7 +11,7 @@ class SetupTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         (root / "linuwu_sense.service").touch()
-        (root / "dkms-source.sh").write_text('[[ $1 == check ]]\n')
+        (root / "dkms-source.sh").write_text('[[ $1 == check || $1 == install ]]\n')
         script = Path("setup.sh").read_text().split("# Start the installer")[0]
         script += """
 failure=$1

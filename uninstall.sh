@@ -85,15 +85,9 @@ unload_modules() {
 remove_dkms() {
     print_status "Removing DKMS installation..."
     
-    if bash ./dkms-source.sh registered; then
-        make dkms-remove
-        print_success "DKMS installation removed"
-    elif [[ $? == 1 ]]; then
-        print_warning "No DKMS installation found"
-    else
-        print_error "Unable to verify DKMS registrations"
-        return 1
-    fi
+    # A failed registration can leave only the migration record.
+    make dkms-remove || return 1
+    print_success "DKMS installation removed"
 }
 
 # Function to remove manual installation

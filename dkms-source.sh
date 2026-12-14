@@ -45,8 +45,8 @@ done
 case ${1:-} in
     registered) (( ${#registered[@]} > 0 )) && exit 0 || exit 1 ;;
     check-remove) exit 0 ;;
-    add|remove|check) ;;
-    *) fail "Expected registered, check, check-remove, add or remove" ;;
+    add|install|remove|check) ;;
+    *) fail "Expected registered, check, check-remove, add, install or remove" ;;
 esac
 
 # Check every destination before replacing any of them. Never adopt an
@@ -62,9 +62,15 @@ done
 # DKMS marks installed builds with kernel-<release>-<arch> links. Reading
 # these avoids executing old dkms.conf files or installing build-only trees.
 modules=/lib/modules
+running=
+if [[ $1 == install ]]; then
+    running=$(uname -r)
+    [[ -f $modules/$running/build/Makefile ]] || fail "Missing kernel headers for $running"
+fi
 # Keep the release list outside the package directories removed by DKMS.
 pending=$database/.linuwu_sense-pending
 declare -A installed=()
+declare -A active_releases=()
 if [[ $1 != remove ]]; then
     if [[ -e $pending || -L $pending ]]; then
         [[ -f $pending && ! -L $pending ]] || fail "Invalid migration file at $pending"
@@ -87,6 +93,7 @@ if [[ $1 != remove ]]; then
                $active == "$database/${package%/*}/kernel-$release-$arch" ]] ||
                 fail "Unexpected DKMS installation link at $active"
             installed[$release]=1
+            active_releases[$active]=$package/$release/$arch
         done
     done
     missing=0
@@ -100,13 +107,72 @@ if [[ $1 != remove ]]; then
 fi
 [[ $1 != check ]] || exit 0
 
+# Preserve the actual, possibly signed/compressed modules before remove --all.
+# The pending list also includes releases from earlier attempts which may no
+# longer have an installed build. Only snapshot releases with an active link.
+snapshot_kernels() {
+    local active release name target archive saved
+    for active in "${!active_releases[@]}"; do
+        target=${active_releases[$active]}
+        release=${target%/*}
+        release=${release##*/}
+        name=${active%/*}
+        name=${name##*/}
+        archive=$name/original_module/$release
+        saved=$tmp/saved/$release
+        if [[ ! -d $saved ]]; then
+            mkdir -p "$saved/db" "$saved/files"
+            (cd "$modules/$release"
+             find . \( -path ./build -o -path ./source \) -prune -o \
+                 \( -type f -o -type l \) \
+                 \( -name linuwu_sense.ko -o -name 'linuwu_sense.ko.*' \) \
+                 -exec cp -a --parents -t "$saved/files" -- {} +)
+        fi
+        (cd "$database"
+         cp -a --parents -t "$saved/db" -- "$target" "${target%/*/*}/source" \
+             "$name/${active##*/}"
+         if [[ -d $archive ]]; then cp -a --parents "$archive" "$saved/db"; fi)
+    done
+}
+
+recover_kernels() {
+    local release saved link failed=0 link_error
+    local -a files
+    shopt -s nullglob
+    for release in "${!installed[@]}"; do
+        saved=$tmp/saved/$release
+        [[ -d $saved ]] || continue
+        link_error=0
+        # install can fail after publishing the new active link. A legacy
+        # registration may use a different name from the replacement.
+        for link in "$database/${current%/*}"/kernel-"$release"-*; do
+            if [[ -L $link && $(readlink -m "$link") == "$database/$current/$release/"* ]]; then
+                unlink "$link" || link_error=1
+            fi
+        done
+        files=("$saved/files/"*)
+        if cp -a --remove-destination "$saved/db/"* "$database/" &&
+           { (( ! ${#files[@]} )) || cp -a --remove-destination "${files[@]}" "$modules/$release/"; } &&
+           depmod -a "$release" && (( ! link_error )); then
+            echo "Restored previous installation for $release. Retry with sudo make install." >&2
+        else
+            echo "Recovery failed for $release. Backup retained at $saved" >&2
+            failed=1
+        fi
+    done
+    return "$failed"
+}
+
 restore_kernels() {
     local release failed=0
     for release in "${!installed[@]}"; do
         if ! dkms build -m "${current%/*}" -v "$version" -k "$release" ||
            ! dkms install -m "${current%/*}" -v "$version" -k "$release"; then
-            echo "Could not restore $release. Retry with sudo dkms install -m ${current%/*} -v $version -k $release" >&2
+            echo "Could not upgrade $release. Retry with sudo make install." >&2
             failed=1
+        else
+            # Keep successful upgrades when another kernel fails.
+            unset 'installed[$release]'
         fi
     done
     return "$failed"
@@ -114,6 +180,19 @@ restore_kernels() {
 
 cleanup_stage() {
     local status=$? tmp=$1 dest=$2 staged=$3 link=$database/$current/source
+    if $migrating; then
+        trap '' HUP INT TERM
+        if (( status )); then
+            recover_kernels || exit 2
+        fi
+        # A recovered registration still needs its sanitized source.
+        local retired
+        for retired in "${registered[@]}"; do
+            if [[ $retired != "$current" && ! -L $database/$retired/source ]]; then
+                rm -rf -- "$sources/${retired/\//-}"
+            fi
+        done
+    fi
     # A signal can arrive as either rename finishes. Check the directories
     # before discarding the only copy of the previous source.
     if [[ -d $tmp/old && ( -d $tmp/new || ! -d $dest ) ]]; then
@@ -136,14 +215,14 @@ retire_registered() {
     local package
     for package in "${registered[@]}"; do
         dkms remove -m "${package%/*}" -v "${package#*/}" --all
-        if [[ $1 == remove || $package != "$current" ]]; then
+        if [[ $1 == remove ]]; then
             rm -rf -- "$sources/${package/\//-}"
         fi
     done
 }
 
 stage_source() (
-    local package=$1 dest=$sources/${1/\//-} tmp staged=
+    local package=$1 dest=$sources/${1/\//-} tmp staged= migrating=false
     tmp=$(mktemp -d "$sources/.linuwu.XXXXXXXX")
     trap 'cleanup_stage "$tmp" "$dest" "$staged"' EXIT
     trap 'exit 129' HUP
@@ -177,8 +256,13 @@ stage_source() (
             printf '%s\n' "${!installed[@]}" > "$record"
             mv -T -- "$record" "$pending"
         fi
+        snapshot_kernels
+        migrating=true
         retire_registered add
         dkms add -m "${current%/*}" -v "$version"
+        # A full install also needs the running kernel, exactly once. Keep
+        # fresh installs out of the list of previously installed releases.
+        if [[ -n $running ]]; then installed[$running]=1; fi
         restore_kernels
     fi
 )
@@ -189,7 +273,7 @@ for package in "${registered[@]}"; do
         stage_source "$package"
     fi
 done
-if [[ $1 == add ]]; then
+if [[ $1 == add || $1 == install ]]; then
     stage_source "$current" add
 else
     retire_registered remove

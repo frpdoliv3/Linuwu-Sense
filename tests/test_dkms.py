@@ -33,6 +33,7 @@ class InstallTests(unittest.TestCase):
 shift 4
 exec /usr/bin/install ${directory:-} "$@"
 """)
+        self.stub("depmod", 'echo "depmod $*" >> calls')
         self.stub("dkms", """echo "$*" >> calls
 if [[ $1 == remove ]]; then
     for conf in sources/*/dkms.conf; do
@@ -42,16 +43,25 @@ if [[ $1 == remove ]]; then
     grep -Fxq "PACKAGE_VERSION=\\"$5\\"" "sources/$3-$5/dkms.conf"
     for link in "db/$3"/kernel-*; do
         if [[ -L $link && $(readlink "$link") == "$5/"* ]]; then
+            release=$(readlink "$link")
+            release=${release#*/}
+            release=${release%/*}
+            file="modules/$release/updates/dkms/linuwu_sense.ko.zst"
+            if [[ -f $file ]]; then unlink "$file"; fi
             unlink "$link"
         fi
     done
     unlink "db/$3/$5/source"
+    python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1])' "db/$3/$5"
 elif [[ $1 == add ]]; then
     mkdir -p "db/$3/$5"
     ln -s "$PWD/sources/$3-$5" "db/$3/$5/source"
 elif [[ $1 == install ]]; then
     [[ -L db/$3/$5/source && $6 == -k && -f modules/$7/build/Makefile ]]
     mkdir -p "db/$3/$5/$7/x86_64/module"
+    mkdir -p "modules/$7/updates/dkms"
+    echo replacement > "db/$3/$5/$7/x86_64/module/linuwu_sense.ko.zst"
+    cp "db/$3/$5/$7/x86_64/module/linuwu_sense.ko.zst" "modules/$7/updates/dkms/"
     ln -sfn "$5/$7/x86_64" "db/$3/kernel-$7-x86_64"
 fi
 """)
@@ -100,11 +110,87 @@ fi
         (self.db / name / target / "module").mkdir(parents=True)
         active = self.db / name / f"kernel-{release}-x86_64"
         active.symlink_to(target)
+        artifact = active / "module/linuwu_sense.ko.zst"
+        artifact.write_text("original")
+        dest = self.root / "modules" / release / "updates/dkms"
+        dest.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(artifact, dest / artifact.name)
         if headers:
             build = self.root / "modules" / release / "build"
             build.mkdir(parents=True, exist_ok=True)
             (build / "Makefile").touch()
         return active
+
+    def test_failed_upgrade_restores_installed_artifacts_before_retry(self):
+        self.live_installer()
+        self.register("linuwu_sense")
+        running = os.uname().release
+        fallback = "6.12-fallback"
+        links = [self.installed_kernel("linuwu_sense", k) for k in (running, fallback)]
+        (self.root / "loaded/linuwu_sense").mkdir(parents=True)
+        self.blacklist.write_text("blacklist acer_wmi\n")
+        self.autoload.write_text("linuwu_sense\n")
+        (self.root / "dkms").rename(self.root / "working-dkms")
+        for failure in ("add", "build", "install", "after-install"):
+            with self.subTest(failure=failure):
+                self.stub("dkms", f"""[[ $1 != {failure} ]] || exit 10
+./working-dkms "$@"
+[[ $1 != install || {failure} != after-install ]]
+""")
+                result = self.execute("make", "install", success=False)
+                self.assertIn("Restored", result.stderr)
+                for release, link in zip((running, fallback), links):
+                    self.assertTrue(link.is_dir())
+                    self.assertEqual((link / "module/linuwu_sense.ko.zst").read_text(), "original")
+                    disk = self.root / "modules" / release / "updates/dkms/linuwu_sense.ko.zst"
+                    self.assertEqual(disk.read_text(), "original")
+                    self.assertIn(f"depmod -a {release}", self.log.read_text())
+                self.assertEqual(self.blacklist.read_text(), "blacklist acer_wmi\n")
+                self.assertEqual(self.autoload.read_text(), "linuwu_sense\n")
+                self.assertFalse((self.root / "reloads").exists())
+        self.stub("dkms", 'exec ./working-dkms "$@"')
+        self.execute("make", "dkms-add")
+        for link in links:
+            self.assertEqual((link / "module/linuwu_sense.ko.zst").read_text(), "replacement\n")
+
+    def test_shell_upgrade_leaves_registered_module_for_snapshot(self):
+        self.register("linuwu_sense")
+        self.installed_kernel("linuwu_sense", os.uname().release)
+        module = (self.root / "modules" / os.uname().release /
+                  "kernel/drivers/platform/x86/linuwu_sense.ko")
+        module.parent.mkdir(parents=True)
+        module.write_text("original")
+        script = Path("install.sh").read_text().split("# Run main function")[0]
+        script = script.replace("/lib/modules/", "modules/")
+        self.execute("bash", "-c", script + "\nread() { REPLY=y; }\nbackup_existing")
+        self.assertEqual(module.read_text(), "original")
+
+    def test_uninstall_cancels_pending_only_migration(self):
+        self.db.mkdir()
+        pending = self.db / ".linuwu_sense-pending"
+        shell, _ = Path("uninstall.sh").read_text().split("# Run main function")
+        menu, _ = Path("setup.sh").read_text().split("# Start the installer")
+        self.uninstall_stubs()
+        for command in (("make", "uninstall"), ("bash", "-c", shell + "\nremove_dkms"),
+                        ("bash", "-c", menu + "\nuninstall")):
+            with self.subTest(command=command[:2]):
+                pending.write_text("obsolete-release\n")
+                for _ in range(2):
+                    self.execute(*command)
+                    self.assertFalse(pending.exists())
+                self.execute("bash", "./dkms-source.sh", "check")
+
+    def test_failed_depmod_retains_recovery_files(self):
+        self.register("linuwu-sense")
+        self.installed_kernel("linuwu-sense", "6.12-fallback")
+        (self.root / "dkms").rename(self.root / "working-dkms")
+        self.stub("dkms", '[[ $1 != add ]] || exit 1\nexec ./working-dkms "$@"')
+        self.stub("depmod", "exit 1")
+        result = self.execute("make", "dkms-add", success=False)
+        backup, = self.sources.glob(".linuwu.*/saved/6.12-fallback")
+        self.assertIn(f"Backup retained at {backup}", result.stderr)
+        self.assertEqual((backup / "files/updates/dkms/linuwu_sense.ko.zst").read_text(),
+                         "original")
 
     def test_migrate_installed_kernels_once(self):
         running = os.uname().release
@@ -149,7 +235,7 @@ fi
             path.parent.mkdir(parents=True)
         self.stub("sudo", """echo "$*" >> calls
 case "$1 $2" in
-    "make dkms-add"|"dkms build"|"dkms install"|"bash ./activate-driver.sh") exec "$@" ;;
+    "bash ./dkms-source.sh"|"bash ./activate-driver.sh") exec "$@" ;;
 esac
 """)
         self.stub("systemctl", 'echo "$*" >> calls; [[ $1 != is-active || -f active ]]')
@@ -245,6 +331,9 @@ main
                          ["modprobe linuwu_sense"])
         for release in (os.uname().release, "6.12-fallback"):
             self.assertTrue((self.db / "linuwu_sense" / f"kernel-{release}-x86_64").is_dir())
+            for action in ("build", "install"):
+                call = f"{action} -m linuwu_sense -v 1.0 -k {release}"
+                self.assertEqual(self.log.read_text().splitlines().count(call), 1)
 
     def test_failed_fallback_build_reports_recovery_and_continues(self):
         self.register("linuwu-sense")
@@ -255,7 +344,9 @@ main
 exec ./working-dkms "$@"
 """)
         result = self.execute("make", "dkms-add", success=False)
-        self.assertIn("sudo dkms install -m linuwu_sense -v 1.0 -k 6.11-failed", result.stderr)
+        self.assertIn("Restored previous installation for 6.11-failed", result.stderr)
+        self.assertIn("sudo make install", result.stderr)
+        self.assertTrue((self.db / "linuwu-sense/kernel-6.11-failed-x86_64").is_dir())
         self.assertTrue((self.db / "linuwu_sense/kernel-6.12-fallback-x86_64").is_dir())
 
     def uninstall_stubs(self, state="not-found", fail_stop=False, failed_save=False):
@@ -413,7 +504,7 @@ if [[ $1 == systemctl && $2 == show ]]; then echo not-found; fi
         for release in (running, fallback):
             self.installed_kernel("linuwu-sense", release)
         self.stub("sudo", """case "$1 $2" in
-    "make dkms-add"|"dkms build"|"dkms install") exec "$@" ;;
+    "bash ./dkms-source.sh") exec "$@" ;;
 esac
 """)
         self.stub("systemctl", "exit 1")
