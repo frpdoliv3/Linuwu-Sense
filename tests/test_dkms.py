@@ -137,17 +137,74 @@ fi
         self.execute("make", "dkms-remove")
         self.assertFalse(active.is_symlink())
 
+    def live_installer(self):
+        makefile = self.root / "Makefile"
+        makefile.write_text(makefile.read_text().replace("KDIR  := /lib/modules", "KDIR  := modules"))
+        script = Path("activate-driver.sh").read_text()
+        (self.root / "activate-driver.sh").write_text(
+            script.replace("/sys/module/", "loaded/").replace("/etc/", "etc/"))
+        self.blacklist = self.root / "etc/modprobe.d/blacklist-acer_wmi.conf"
+        self.autoload = self.root / "etc/modules-load.d/linuwu_sense.conf"
+        for path in (self.blacklist, self.autoload):
+            path.parent.mkdir(parents=True)
+        self.stub("sudo", """echo "$*" >> calls
+case "$1 $2" in
+    "make dkms-add"|"dkms build"|"dkms install"|"bash ./activate-driver.sh") exec "$@" ;;
+esac
+""")
+        self.stub("systemctl", 'echo "$*" >> calls; [[ $1 != is-active || -f active ]]')
+        self.stub("sleep", "exit 0")
+        self.stub("modprobe", 'echo "$0 $*" >> calls; echo "modprobe $*" >> reloads; mkdir -p "loaded/$1"')
+        self.stub("rmmod", 'echo "rmmod $*" >> calls; rmdir "loaded/$1"')
+
+    def test_failed_first_install_keeps_stock_driver(self):
+        self.live_installer()
+        stock = self.root / "loaded/acer_wmi"
+        stock.mkdir(parents=True)
+        result = self.execute("make", "install", success=False)
+        self.assertIn("Missing kernel headers", result.stderr)
+        self.assertFalse(self.log.exists())
+
+        build = self.root / "modules" / os.uname().release / "build"
+        build.mkdir(parents=True)
+        (build / "Makefile").touch()
+        (self.root / "dkms").rename(self.root / "working-dkms")
+        for command in ("build", "install"):
+            self.stub("dkms", f'[[ $1 != {command} ]] || exit 10\nexec ./working-dkms "$@"')
+            self.execute("make", "install", success=False)
+            self.assertNotIn("is-active", self.log.read_text())
+            self.assertTrue(stock.exists())
+            self.assertFalse(self.blacklist.exists())
+            self.assertFalse(self.autoload.exists())
+
+        (self.root / "working-dkms").replace(self.root / "dkms")
+        (self.root / "modprobe").rename(self.root / "working-modprobe")
+        self.stub("modprobe", '[[ $1 != linuwu_sense ]] || exit 1\nexec ./working-modprobe "$@"')
+        self.blacklist.write_text("original")
+        (self.root / "active").touch()
+        self.execute("make", "install", success=False)
+        self.assertTrue(stock.exists())
+        self.assertEqual(self.blacklist.read_text(), "original")
+        self.assertFalse(self.autoload.exists())
+        self.assertIn("start linuwu_sense.service", self.log.read_text())
+        self.assertNotIn("install-state", self.log.read_text())
+
+    def test_failed_boot_write_restores_stock_driver_and_policy(self):
+        self.live_installer()
+        stock = self.root / "loaded/acer_wmi"
+        stock.mkdir(parents=True)
+        self.blacklist.write_text("original")
+        self.autoload.parent.rmdir()
+        self.execute("bash", "./activate-driver.sh", success=False)
+        self.assertEqual(self.blacklist.read_text(), "original")
+        self.assertTrue(stock.exists())
+        self.assertFalse((self.root / "loaded/linuwu_sense").exists())
+
     def test_full_install_reloads_only_the_running_driver(self):
         self.register("linuwu-sense")
         self.installed_kernel("linuwu-sense", os.uname().release)
         self.installed_kernel("linuwu-sense", "6.12-fallback")
-        self.stub("sudo", """case "$1 $2" in
-    "make dkms-add"|"dkms build"|"dkms install") exec "$@" ;;
-    "modprobe "*) echo "$*" >> reloads ;;
-esac
-""")
-        self.stub("systemctl", "exit 1")
-        self.stub("sleep", "exit 0")
+        self.live_installer()
         self.execute("make", "install")
         self.assertEqual((self.root / "reloads").read_text().splitlines(),
                          ["modprobe linuwu_sense"])
