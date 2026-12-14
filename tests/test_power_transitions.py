@@ -1,5 +1,6 @@
 """Inject firmware failures into the driver and save its sysfs output on stop."""
 import ctypes
+import errno
 import json
 from pathlib import Path
 import subprocess
@@ -194,6 +195,24 @@ class PowerTransitions(unittest.TestCase):
         self.check_stop([20, 30, 6, 70, 80, 1])
         self.assertEqual(self.driver.hotkey(), 0)
         self.check_stop([20, 30, 6, 70, 80, 4])
+
+    def test_pair_write_rollback_and_recovery(self):
+        target = b"12,14,1,25,30,4"
+        for rollback_fails in (False, True):
+            with self.subTest(rollback_fails=rollback_fails):
+                self.start(True)
+                self.assertGreater(self.driver.set_fans(b"60,65"), 0)
+                self.driver.inject_failures(2 if rollback_fails else 0, 1)
+                self.assertEqual(self.driver.store(target), -errno.EIO)
+                self.driver.inject_failures(0, 0)
+                self.check_active("0,0,4" if rollback_fails else "60,65,5")
+                self.check_stop([20, 30, 6, 60, 65, 5])
+                self.driver.firmware_change(1)
+                self.check_stop([20, 30, 6, 60, 65, 5 if rollback_fails else 1])
+                self.assertEqual(self.driver.store(target), len(target))
+                self.check_stop([12, 14, 1, 25, 30, 4])
+                self.driver.firmware_change(5)
+                self.check_stop([12, 14, 1, 25, 30, 5])
 
     def test_explicit_pair_replaces_pending_target(self):
         self.start(True)

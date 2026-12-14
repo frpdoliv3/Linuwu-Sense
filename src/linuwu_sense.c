@@ -3755,6 +3755,12 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
              !write_thermal_profile(old->thermal_profile) &&
              ACPI_SUCCESS(acer_set_fan_speed(old->cpu_fan_speed, old->gpu_fan_speed)))
              return -EIO;
+         /* A fallback fan command cannot restore a coherent triplet.
+          * Preserve the last known settings until a complete apply. */
+         if (!pending_power_state && old && active_supply >= 0 &&
+             valid_power_state(old, active_supply))
+             *power_state_for(active_supply) = *old;
+         pending_power_state = power_state_for(on_ac);
          if (ACPI_FAILURE(acer_set_fan_speed(0, 0)))
              pr_warn("Could not restore automatic fan control\n");
          return -EIO;
