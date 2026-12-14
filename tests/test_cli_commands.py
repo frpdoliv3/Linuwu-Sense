@@ -53,3 +53,29 @@ class CommandTests(unittest.TestCase):
     def test_unwritable_profile_location(self):
         (self.root / ".config").touch()
         self.run_cli("--save-profile", "gaming", expected=1)
+
+    def test_bad_zone_arguments_precede_any_device_action(self):
+        for value in ("bright", "-1", "101", "1.5"):
+            result = self.run_cli("--fan-speed", "40", "50", "--per-zone-mode",
+                                  *(["112233"] * 4), value, expected=2)
+            self.assertIn("brightness", result.stderr)
+            self.assertEqual(self.fans.read_text(), "10,20")
+        for option, count in (("--fan-speed", 2), ("--per-zone-mode", 5),
+                              ("--four-zone-mode", 7)):
+            self.run_cli(option, *(["0"] * (count - 1)), expected=2)
+
+    def test_per_zone_boundaries(self):
+        keyboard = self.root / "four_zoned_kb"
+        keyboard.mkdir()
+        colors = ["112233", "aabbcc", "123ABC", "000000"]
+        for value in ("0", "100"):
+            self.run_cli("--per-zone-mode", *colors, value)
+            self.assertEqual((keyboard / "per_zone_mode").read_text(),
+                             ",".join([*colors, value]))
+
+    def test_help_shows_each_argument_once(self):
+        usage = self.run_cli("--help").stdout.split("\n\n")[0]
+        usage = " ".join(usage.split())
+        for fields in ("--fan-speed CPU GPU", "--per-zone-mode ZONE1 ZONE2 ZONE3 ZONE4 BRIGHTNESS",
+                       "--four-zone-mode MODE SPEED BRIGHTNESS DIRECTION RED GREEN BLUE"):
+            self.assertIn(f"[{fields}]", usage)
