@@ -104,6 +104,11 @@ int start(int plugged_in, const char *settings)
     return store(settings);
 }
 
+void set_supply(int plugged_in)
+{
+    on_ac = plugged_in;
+}
+
 int transition(int plugged_in, int bad_read, int bad_write, int bad_fan)
 {
     on_ac = plugged_in;

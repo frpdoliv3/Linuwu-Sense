@@ -101,6 +101,24 @@ class PowerTransitions(unittest.TestCase):
                     finally:
                         self.driver.set_supported_profiles(previous)
 
+    def test_early_reads_and_duplicate_notifications_preserve_ownership(self):
+        for on_ac in (False, True):
+            with self.subTest(on_ac=on_ac):
+                self.start(not on_ac)
+                self.driver.set_supply(on_ac)
+                self.check_stop()
+                self.driver.transition(on_ac, 0, 0, 0)
+                self.check_stop()
+                self.assertGreater(self.driver.set_fans(b"45,55"), 0)
+                self.assertEqual(self.driver.transition(on_ac, 0, 0, 0), 0)
+                expected = PROFILES.copy()
+                index = 3 if on_ac else 0
+                expected[index:index + 2] = [45, 55]
+                self.check_stop(expected)
+                self.driver.transition(not on_ac, 0, 0, 0)
+                self.check_active("20,30,6" if on_ac else "70,80,5")
+                self.check_stop(expected)
+
     def test_one_snapshot_even_if_firmware_read_fails(self):
         for on_ac in (False, True):
             for failed_read in (1, 2):
