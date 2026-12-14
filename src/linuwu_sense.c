@@ -1669,11 +1669,13 @@ static struct quirk_entry quirk_acer_nitro = {
          break;
      case ACER_CAP_MAILLED:
          if (quirks->mailled == 1) {
+             int err;
+
              param = value ? 0x92 : 0x93;
              i8042_lock_chip();
-             i8042_command(&param, 0x1059);
+             err = i8042_command(&param, 0x1059);
              i8042_unlock_chip();
-             return 0;
+             return err ? AE_ERROR : AE_OK;
          }
          break;
      default:
@@ -2189,15 +2191,15 @@ static struct quirk_entry quirk_acer_nitro = {
  /*
   * LED device (Mail LED only, no other LEDs known yet)
   */
- static void mail_led_set(struct led_classdev *led_cdev,
- enum led_brightness value)
+ static int mail_led_set(struct led_classdev *led_cdev, enum led_brightness value)
  {
-     set_u32(value, ACER_CAP_MAILLED);
+     return ACPI_FAILURE(set_u32(value, ACER_CAP_MAILLED)) ? -EIO : 0;
  }
  
  static struct led_classdev mail_led = {
      .name = "acer-wmi::mail",
-     .brightness_set = mail_led_set,
+     .max_brightness = 1,
+     .brightness_set_blocking = mail_led_set,
  };
  
  static int acer_led_init(struct device *dev)

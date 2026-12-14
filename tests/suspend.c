@@ -10,7 +10,12 @@ typedef uint32_t u32;
 #define ACER_CAP_BRIGHTNESS 2
 #define ACPI_FAILURE(status) ((status) != 0)
 #define ACPI_SUCCESS(status) ((status) == 0)
-#define LED_OFF 0
+enum led_brightness { LED_OFF, LED_ON };
+struct led_classdev {
+    const char *name;
+    int max_brightness;
+    int (*brightness_set_blocking)(struct led_classdev *, enum led_brightness);
+};
 #define BACKLIGHT_PLATFORM 1
 #define BACKLIGHT_POWER_ON 0
 #define IS_ERR(p) false
@@ -77,5 +82,13 @@ int main(void)
     assert(acer_bl_ops.get_brightness(&display) == 9);
     failed_writes = ACER_CAP_BRIGHTNESS;
     assert(acer_bl_ops.update_status(&display) == -EIO);
+
+    assert(mail_led.max_brightness == 1);
+    assert(!mail_led.brightness_set_blocking(&mail_led, LED_OFF));
+    assert(written[ACER_CAP_MAILLED] == 0);
+    assert(!mail_led.brightness_set_blocking(&mail_led, mail_led.max_brightness));
+    assert(written[ACER_CAP_MAILLED] == 1);
+    failed_writes = ACER_CAP_MAILLED;
+    assert(mail_led.brightness_set_blocking(&mail_led, LED_OFF) == -EIO);
     return 0;
 }

@@ -18,6 +18,7 @@ class SuspendTests(unittest.TestCase):
             (directory / "callbacks.h").write_text(
                 section("struct acer_data {", "struct acer_debug {") +
                 "static struct { struct acer_data data; } mock, *interface = &mock;\n" +
+                section("static int mail_led_set(", "static int acer_led_init(") +
                 section("static struct backlight_device *acer_backlight_device;",
                         "static void acer_backlight_exit(") +
                 section("static int acer_suspend(", "#else"))
