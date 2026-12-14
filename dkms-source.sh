@@ -143,6 +143,11 @@ recover_kernels() {
         saved=$tmp/saved/$release
         [[ -d $saved ]] || continue
         link_error=0
+        # A successfully installed replacement may have a different path
+        # or compression. Let DKMS withdraw it before restoring the snapshot.
+        if [[ $release == "$running" ]] && $running_installed; then
+            dkms uninstall -m "${current%/*}" -v "$version" -k "$release" || link_error=1
+        fi
         # install can fail after publishing the new active link. A legacy
         # registration may use a different name from the replacement.
         for link in "$database/${current%/*}"/kernel-"$release"-*; do
@@ -170,6 +175,9 @@ restore_kernels() {
            ! dkms install -m "${current%/*}" -v "$version" -k "$release"; then
             echo "Could not upgrade $release. Retry with sudo make install." >&2
             failed=1
+        elif [[ $release == "$running" ]]; then
+            # Keep the running build recoverable until activation commits.
+            running_installed=true
         else
             # Keep successful upgrades when another kernel fails.
             unset 'installed[$release]'
@@ -180,11 +188,15 @@ restore_kernels() {
 
 cleanup_stage() {
     local status=$? tmp=$1 dest=$2 staged=$3 link=$database/$current/source
+    local disk_failed=0
     if $migrating; then
         trap '' HUP INT TERM
         if (( status )); then
-            recover_kernels || exit 2
+            recover_kernels || disk_failed=1
         fi
+        # Reload only after the previous build is back on disk and indexed.
+        if [[ -n $backup ]]; then finish_activation "$status" "$disk_failed"; fi
+        if (( disk_failed )); then exit 2; fi
         # A recovered registration still needs its sanitized source.
         local retired
         for retired in "${registered[@]}"; do
@@ -223,6 +235,7 @@ retire_registered() {
 
 stage_source() (
     local package=$1 dest=$sources/${1/\//-} tmp staged= migrating=false
+    local running_installed=false backup=
     tmp=$(mktemp -d "$sources/.linuwu.XXXXXXXX")
     trap 'cleanup_stage "$tmp" "$dest" "$staged"' EXIT
     trap 'exit 129' HUP
@@ -264,6 +277,10 @@ stage_source() (
         # fresh installs out of the list of previously installed releases.
         if [[ -n $running ]]; then installed[$running]=1; fi
         restore_kernels
+        if [[ -n $running ]]; then
+            # Share this subshell's EXIT trap across installation and binding.
+            source ./activate-driver.sh install
+        fi
     fi
 )
 

@@ -101,7 +101,6 @@ install:
 	@test -x /usr/bin/python3 || { echo "Python 3 is required for state persistence."; exit 1; }
 	@test -f "$(KDIR)/Makefile" || { echo "Missing kernel headers for $(KVER)" >&2; exit 1; }
 	sudo bash ./dkms-source.sh install
-	sudo bash ./activate-driver.sh
 	@echo "Installing Linuwu-Sense control script..."
 	@sudo install -m 755 Linuwu-Sense.py /usr/local/bin/linuwu-sense
 	@echo "Linuwu-Sense control script installed as 'linuwu-sense' command."

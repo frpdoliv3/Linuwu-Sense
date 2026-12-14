@@ -56,6 +56,10 @@ if [[ $1 == remove ]]; then
 elif [[ $1 == add ]]; then
     mkdir -p "db/$3/$5"
     ln -s "$PWD/sources/$3-$5" "db/$3/$5/source"
+elif [[ $1 == uninstall ]]; then
+    [[ $6 == -k && -L db/$3/kernel-$7-x86_64 ]]
+    unlink "modules/$7/updates/dkms/linuwu_sense.ko.zst"
+    unlink "db/$3/kernel-$7-x86_64"
 elif [[ $1 == install ]]; then
     [[ -L db/$3/$5/source && $6 == -k && -f modules/$7/build/Makefile ]]
     mkdir -p "db/$3/$5/$7/x86_64/module"
@@ -158,6 +162,22 @@ case "$1 $2" in
 esac
 """)
 
+    def installed_kernel(self, name, release, headers=True):
+        target = Path("1.0") / release / "x86_64"
+        (self.db / name / target / "module").mkdir(parents=True)
+        active = self.db / name / f"kernel-{release}-x86_64"
+        active.symlink_to(target)
+        artifact = active / "module/linuwu_sense.ko.zst"
+        artifact.write_text("original")
+        dest = self.root / "modules" / release / "updates/dkms"
+        dest.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(artifact, dest / artifact.name)
+        if headers:
+            build = self.root / "modules" / release / "build"
+            build.mkdir(parents=True, exist_ok=True)
+            (build / "Makefile").touch()
+        return active
+
 
 class InstallTests(InstallerFixture):
     def test_fresh_registration(self):
@@ -178,22 +198,6 @@ class InstallTests(InstallerFixture):
             "remove -m linuwu_sense -v 1.0 --all",
             "remove -m linuwu-sense -v 1.0 --all",
             "add -m linuwu_sense -v 1.0"])
-
-    def installed_kernel(self, name, release, headers=True):
-        target = Path("1.0") / release / "x86_64"
-        (self.db / name / target / "module").mkdir(parents=True)
-        active = self.db / name / f"kernel-{release}-x86_64"
-        active.symlink_to(target)
-        artifact = active / "module/linuwu_sense.ko.zst"
-        artifact.write_text("original")
-        dest = self.root / "modules" / release / "updates/dkms"
-        dest.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(artifact, dest / artifact.name)
-        if headers:
-            build = self.root / "modules" / release / "build"
-            build.mkdir(parents=True, exist_ok=True)
-            (build / "Makefile").touch()
-        return active
 
     def test_failed_upgrade_restores_installed_artifacts_before_retry(self):
         self.live_installer()
@@ -559,12 +563,7 @@ if [[ $1 == systemctl && $2 == show ]]; then echo not-found; fi
         self.register("linuwu-sense")
         for release in (running, fallback):
             self.installed_kernel("linuwu-sense", release)
-        self.stub("sudo", """case "$1 $2" in
-    "bash ./dkms-source.sh") exec "$@" ;;
-esac
-""")
-        self.stub("systemctl", "exit 1")
-        self.stub("sleep", "exit 0")
+        self.live_installer()
         (self.root / "dkms").rename(self.root / "working-dkms")
         for failure in ("before", "after", "rebuild"):
             self.stub("dkms", f"""failure={failure}

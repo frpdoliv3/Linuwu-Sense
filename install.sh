@@ -259,7 +259,6 @@ main() {
     bash ./dkms-source.sh check
     backup_existing
     install_dkms_module
-    bash ./activate-driver.sh
     setup_permissions
     verify_installation
     display_post_install_info

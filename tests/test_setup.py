@@ -51,6 +51,72 @@ esac
         for path in (self.blacklist, self.autoload, self.unit, self.helper):
             path.write_text("original")
 
+    def test_upgrade_recovers_the_actual_running_build_before_reload(self):
+        self.simulate_update()
+        running = os.uname().release
+        active = self.installed_kernel("linuwu_sense", running)
+        fallback = self.installed_kernel("linuwu_sense", "6.12-fallback")
+        artifact = "module/linuwu_sense.ko.zst"
+        disk = self.root / "modules" / running / "updates/dkms/linuwu_sense.ko.zst"
+        (self.root / "modprobe").rename(self.root / "working-modprobe")
+        self.stub("modprobe", """if [[ $1 == linuwu_sense ]]; then
+    version=$(cat "modules/$(uname -r)/updates/dkms/linuwu_sense.ko.zst")
+    echo "loading $version" >> calls
+    if [[ -f reject-new && $version == replacement ]]; then
+        mkdir -p loaded/linuwu_sense
+        exit 0
+    fi
+fi
+exec ./working-modprobe "$@"
+""")
+        for fault, command in (("fault-save", ("make", "install")),
+                               ("busy", ("bash", "install.sh")),
+                               ("reject-new", ("bash", "setup.sh", "update")),
+                               ("autoload", ("make", "install"))):
+            with self.subTest(fault=fault):
+                marker = self.root / fault
+                marker.touch()
+                if fault == "autoload":
+                    self.autoload.unlink()
+                    self.autoload.parent.rmdir()
+                result = self.execute(*command, success=False)
+                self.assertEqual(disk.read_text(), "original")
+                self.assertEqual((active / artifact).read_text(), "original")
+                self.assertEqual((fallback / artifact).read_text(), "replacement\n")
+                self.assertTrue(self.bound.is_dir())
+                self.assertEqual(self.blacklist.read_text(), "original")
+                self.assertNotIn("recovery incomplete", result.stderr)
+                calls = self.log.read_text()
+                self.assertIn(f"uninstall -m linuwu_sense -v 1.0 -k {running}", calls)
+                if fault in ("reject-new", "autoload"):
+                    self.assertLess(calls.index(f"depmod -a {running}"), calls.index("loading original"))
+                if fault == "fault-save":
+                    self.assertFalse(self.active.exists())
+                    (self.root / "failed").unlink()
+                    self.active.touch()
+                else:
+                    self.assertTrue(self.active.exists())
+                if fault == "autoload":
+                    self.autoload.parent.mkdir()
+                marker.unlink()
+                self.log.unlink()
+        self.execute("make", "install")
+        self.assertEqual(disk.read_text(), "replacement\n")
+        self.assertFalse((self.db / ".linuwu_sense-pending").exists())
+
+    def test_failed_module_index_recovery_keeps_backup_and_uses_stock(self):
+        self.simulate_update()
+        self.installed_kernel("linuwu_sense", os.uname().release)
+        self.stub("depmod", "exit 1")
+        (self.root / "fault-install-state").touch()
+        result = self.execute("make", "install", success=False)
+        self.assertIn("Recovery failed for", result.stderr)
+        self.assertIn("Driver recovery incomplete", result.stderr)
+        self.assertTrue(self.stock.is_dir())
+        self.assertFalse(self.active.exists())
+        self.assertEqual(self.log.read_text().count("modprobe linuwu_sense"), 1)
+        self.assertTrue(list(self.sources.glob(".linuwu.*/saved/*/files/*")))
+
     def test_partial_upgrades_fail(self):
         for failure in ("install-state", "daemon-reload", "enable", "start",
                         "is-active", "blacklist", "autoload"):

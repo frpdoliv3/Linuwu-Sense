@@ -202,20 +202,15 @@ install_drivers() {
 
   echo -e "${YELLOW}Installing DKMS drivers...${NC}"
 
-  bash ./dkms-source.sh install || return 1
-  CURRENT_VERSION="${MODULE_VERSION}"
-
   echo ""
   echo -e "${RED}****             ATTENTION!!!            ****${NC}"
   echo -e "${RED}Stock WMI driver will be unloaded and${NC}"
   echo -e "${RED}the new DKMS driver will be loaded.${NC}"
-  echo -e "${RED}If the system crashes or freezes then${NC}"
-  echo -e "${RED}it is safe to reboot, the new driver will NOT${NC}"
-  echo -e "${RED}load automatically unless install finishes.${NC}"
   echo ""
   pause
 
-  bash ./activate-driver.sh || return 1
+  bash ./dkms-source.sh install || return 1
+  CURRENT_VERSION="${MODULE_VERSION}"
 
   echo ""
   echo -e "${GREEN}DKMS drivers installed successfully!${NC}"
