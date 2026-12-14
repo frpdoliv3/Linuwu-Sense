@@ -4077,6 +4077,7 @@ static acpi_status __init wmid3_set_function_mode(u8 app_status, u8 app_mask)
  };
  MODULE_DEVICE_TABLE(hid, acer_hid_rgb_table);
 
+ static bool acer_hid_rgb_registered;
  static struct hid_driver acer_hid_rgb_driver = {
      .name     = "acer-hid-rgb",
      .id_table = acer_hid_rgb_table,
@@ -5031,8 +5032,13 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out)
      /* Override any initial settings with values from the commandline */
      acer_commandline_init();
 
-     if (hid_register_driver(&acer_hid_rgb_driver))
-         pr_warn("Failed to register Acer HID RGB driver\n");
+     if (quirks->nitro_hid_kb) {
+         err = hid_register_driver(&acer_hid_rgb_driver);
+         if (err)
+             pr_warn("Failed to register Acer HID RGB driver: %d\n", err);
+         else
+             acer_hid_rgb_registered = true;
+     }
 
      return 0;
 
@@ -5062,7 +5068,8 @@ static acpi_status get_kb_status(struct get_four_zoned_kb_output *out)
      if (acer_wmi_accel_dev)
          input_unregister_device(acer_wmi_accel_dev);
  
-     hid_unregister_driver(&acer_hid_rgb_driver);
+     if (acer_hid_rgb_registered)
+         hid_unregister_driver(&acer_hid_rgb_driver);
      remove_debugfs();
      platform_driver_unregister(&acer_platform_driver);
      anv15_ec_profile_exit();
